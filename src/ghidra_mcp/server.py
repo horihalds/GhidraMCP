@@ -17,6 +17,10 @@ Tools for reverse engineering the program open in Ghidra. Start with get_metadat
 binary, find_functions to discover functions, and get_entry_points for analysis roots. Addresses
 are hex strings such as "0x401000". List tools are paginated with offset/limit and report
 has_more/total. Prefer address-based edits because names can be ambiguous.
+Editing tools change the program in memory only; call save_program to persist the changes.
+Tools that rewrite or discard existing work (disassemble_bytes, apply_data_type, delete_data_type,
+create_memory_block, delete_memory_block, set_image_base, close_program) document their effect in
+their descriptions. get_ui_cursor is GUI-only (gui_context capability).
 """
 
 Result = dict[str, Any]
@@ -69,7 +73,10 @@ def create_server(
 
         @mcp.tool()
         def get_ui_cursor() -> Result:
-            """Current address, containing function, label, and data type from the Ghidra GUI."""
+            """Current address, containing function, label, and data type from the Ghidra GUI.
+
+            GUI-only: requires a CodeBrowser tool and the gui_context capability.
+            """
             return get("get_ui_cursor")
 
     @mcp.tool()
@@ -113,7 +120,11 @@ def create_server(
 
     @mcp.tool()
     def get_function_count() -> Result:
-        """Total number of functions in the program."""
+        """Number of functions defined in program memory.
+
+        External/import functions are reported separately as external_function_count; the
+        response also includes total_function_count.
+        """
         return get("get_function_count")
 
     @mcp.tool()
@@ -125,13 +136,21 @@ def create_server(
     @mcp.tool()
     def list_strings(filter: str | None = None, min_length: int = 1, offset: int = 0,
                      limit: int = 200) -> Result:
-        """List defined strings, optionally filtered by substring and minimum length."""
+        """List defined strings, optionally filtered by substring and minimum length.
+
+        Scans at most 100,000 defined data items. The response includes ``scanned`` and
+        ``truncated`` so callers can detect an incomplete scan on very large programs.
+        """
         return get("list_strings", filter=filter, min_length=min_length, offset=offset, limit=limit)
 
     @mcp.tool()
     def search_strings(pattern: str, regex: bool = False, offset: int = 0,
                        limit: int = 200) -> Result:
-        """Search defined strings by substring or regular expression."""
+        """Search defined strings by substring or regular expression.
+
+        Scans at most 100,000 defined data items. The response includes ``scanned`` and
+        ``truncated`` so callers can detect an incomplete scan on very large programs.
+        """
         return get("search_strings", pattern=pattern, regex=regex, offset=offset, limit=limit)
 
     @mcp.tool()
@@ -159,7 +178,12 @@ def create_server(
     @mcp.tool()
     def get_external_location(address: str | None = None, name: str | None = None,
                               library: str | None = None) -> Result:
-        """External location details by address, symbol name, or DLL/library name."""
+        """External location details by address, symbol name, or DLL/library name.
+
+        Accepts resolved memory addresses and the EXTERNAL-space address of unresolved
+        imports (for example ``EXTERNAL:00000001``, returned as ``external_space_address``).
+        Names match the symbol name or the original imported name.
+        """
         return get("get_external_location", address=address, name=name, library=library)
 
     # ---- functions ------------------------------------------------------------------------
@@ -182,9 +206,17 @@ def create_server(
                    offset=offset, limit=limit)
 
     @mcp.tool()
-    def disassemble_bytes(address: str, bytes: str, count: int = 0) -> Result:
-        """Disassemble a range of supplied bytes at an address."""
-        return post("disassemble_bytes", address=address, bytes=bytes, count=count)
+    def disassemble_bytes(address: str, bytes: str, count: int = 0,
+                          patch: bool = False) -> Result:
+        """Disassemble supplied bytes at an address without modifying the program.
+
+        The default is a read-only decode: no memory, code units, or blocks are written. Set
+        patch=true to write the bytes, clear existing instructions in the range, and disassemble
+        them in place; unmapped addresses get an overlay memory block whose qualified address is
+        returned. Patched memory is unsaved until save_program.
+        """
+        return post("disassemble_bytes", address=address, bytes=bytes, count=count,
+                    patch=patch)
 
     @mcp.tool()
     def force_decompile(function: str | None = None, address: str | None = None) -> Result:
@@ -517,14 +549,26 @@ def create_server(
     def apply_data_type(address: str, type_name: str | None = None,
                         data_type: str | None = None, type: str | None = None,
                         clear_existing: bool = True) -> Result:
-        """Apply a data type at an address, optionally clearing overlapping units."""
+        """Apply a data type at an address, optionally clearing the full existing item first.
+
+        This replaces whatever is at the address. clear_existing (default true) clears the entire
+        containing code unit or data item before creating the new type, not just the new type's
+        length; pass false to keep the surrounding item. The response reports previous_type and
+        previous_size when an item was replaced. Changes are in memory until save_program.
+        """
         return post("apply_data_type", address=address, type_name=type_name,
                     data_type=data_type, type=type, clear_existing=clear_existing)
 
     @mcp.tool()
     def delete_data_type(type_name: str | None = None, name: str | None = None,
                          force: bool = False) -> Result:
-        """Delete a data type, reporting references unless force is true."""
+        """Delete a data type, reporting references unless force is true.
+
+        Destructive: force=true also clears data items that reference the type before removing it
+        and returns their addresses in ``cleared_data``. Without force, a referenced type is not
+        deleted and the call fails with error code ``TYPE_IN_USE``. Changes are in memory until
+        save_program.
+        """
         return post("delete_data_type", type_name=type_name, name=name, force=force)
 
     @mcp.tool()
@@ -668,12 +712,19 @@ def create_server(
 
     @mcp.tool()
     def save_program(comment: str | None = None) -> Result:
-        """Save the current program."""
+        """Save the current program, persisting in-memory edits to the project.
+
+        Nothing is written until this (or save_all_programs) is called. comment becomes the
+        version comment, defaulting to "Saved by ghidra-mcp".
+        """
         return post("save_program", comment=comment)
 
     @mcp.tool()
     def save_all_programs(comment: str | None = None) -> Result:
-        """Save every open program."""
+        """Save every open program, persisting their in-memory edits.
+
+        Per-program failures are reported in the response rather than aborting the others.
+        """
         return post("save_all_programs", comment=comment)
 
     @mcp.tool()
@@ -688,7 +739,11 @@ def create_server(
 
     @mcp.tool()
     def close_program(name: str | None = None, path: str | None = None) -> Result:
-        """Close a program by name or project path."""
+        """Close a program by name or project path.
+
+        The tool does not save: call save_program first if you want to keep edits. Ghidra may
+        prompt to save when running in the GUI.
+        """
         return post("close_program", name=name, path=path)
 
     @mcp.tool()
@@ -724,7 +779,14 @@ def create_server(
     def create_memory_block(name: str, address: str, size: int, read: bool = True,
                             write: bool = True, execute: bool = False,
                             bytes: str | None = None, overlay: bool = False) -> Result:
-        """Create a memory block, optionally initialized with hex bytes."""
+        """Create a memory block, optionally initialized with hex bytes.
+
+        This adds and initializes program memory and is unsaved until save_program. It fails if
+        the range overlaps an existing block. ``overlay=True`` creates a new overlay address
+        space rather than modifying the loaded image. Read it with a qualified address,
+        ``<address_space>::<address>``; the response's ``address_space`` and ``qualified_start``
+        give the exact prefix (usually the block name).
+        """
         return post("create_memory_block", name=name, address=address, size=size, read=read,
                     write=write, execute=execute, bytes=bytes, overlay=overlay)
 
@@ -737,8 +799,22 @@ def create_server(
                     execute=execute, comment=comment)
 
     @mcp.tool()
+    def delete_memory_block(name: str) -> Result:
+        """Delete a memory block, including overlay blocks, and return its metadata.
+
+        Destructive: the block's bytes and the code/data defined in it are removed. Changes are
+        unsaved until save_program.
+        """
+        return post("delete_memory_block", name=name)
+
+    @mcp.tool()
     def set_image_base(address: str) -> Result:
-        """Rebase the program image to a new base address."""
+        """Rebase the program image to a new base address.
+
+        This shifts every address in the program; addresses from earlier responses no longer
+        resolve afterward. Re-read get_metadata after rebasing. The change is in memory until
+        save_program.
+        """
         return post("set_image_base", address=address)
 
     return mcp

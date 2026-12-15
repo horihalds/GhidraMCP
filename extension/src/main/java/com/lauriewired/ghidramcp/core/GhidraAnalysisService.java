@@ -90,6 +90,8 @@ public class GhidraAnalysisService {
 		while (it.hasNext() && entryPoints.size() < MAX_ENTRY_POINTS) {
 			entryPoints.add(it.next().toString());
 		}
+		int functionCount = count(program.getFunctionManager().getFunctions(true));
+		int externalFunctionCount = count(program.getFunctionManager().getExternalFunctions());
 		return new ProgramInfo(
 			program.getName(),
 			program.getDomainFile() != null ? program.getDomainFile().getPathname() : null,
@@ -104,8 +106,9 @@ public class GhidraAnalysisService {
 			str(program.getMinAddress()),
 			str(program.getMaxAddress()),
 			program.getMemory().getSize(),
-			count(program.getFunctionManager().getFunctions(true)),
-			count(program.getFunctionManager().getExternalFunctions()),
+			functionCount,
+			externalFunctionCount,
+			functionCount + externalFunctionCount,
 			entryPoints,
 			program.getExecutableMD5(),
 			program.getExecutableSHA256());
@@ -155,7 +158,10 @@ public class GhidraAnalysisService {
 		Page.Builder<Segment> page = new Page.Builder<>(offset, limit);
 		for (MemoryBlock b : program.getMemory().getBlocks()) {
 			page.offer(() -> new Segment(b.getName(), str(b.getStart()), str(b.getEnd()),
-				b.getSize(), permissions(b), b.isInitialized()));
+				ToolSupport.qualifiedAddress(b.getStart()),
+				ToolSupport.qualifiedAddress(b.getEnd()),
+				b.getStart().getAddressSpace().getName(), b.getSize(), permissions(b),
+				b.isInitialized(), b.isOverlay()));
 		}
 		return page.build();
 	}
@@ -524,8 +530,9 @@ public class GhidraAnalysisService {
 				}
 			}
 			if (target == null) {
-				throw McpException.notFound(
-					"Variable '" + oldName + "' not found in " + f.getName());
+				// The decompiler omits some database variables (for example undefined-typed
+				// locals and parameters). Fall back to the function's variable list.
+				return renameDatabaseVariable(program, f, oldName, newName);
 			}
 			HighSymbol symbol = target;
 			boolean fullCommit = checkFullCommit(symbol, hf);
@@ -538,6 +545,24 @@ public class GhidraAnalysisService {
 					SourceType.USER_DEFINED);
 				return new Renamed(str(f.getEntryPoint()), oldName, newName);
 			});
+		});
+	}
+
+	private Renamed renameDatabaseVariable(Program program, Function f, String oldName,
+			String newName) {
+		Variable target = databaseVariable(f, oldName);
+		if (target == null) {
+			throw McpException.notFound(
+				"Variable '" + oldName + "' not found in " + f.getName());
+		}
+		Variable duplicate = databaseVariable(f, newName);
+		if (duplicate != null && !newName.equals(oldName)) {
+			throw McpException.conflict(
+				"A variable named '" + newName + "' already exists in " + f.getName());
+		}
+		return write(program, "Rename variable", () -> {
+			target.setName(newName, SourceType.USER_DEFINED);
+			return new Renamed(str(f.getEntryPoint()), oldName, target.getName());
 		});
 	}
 
@@ -558,8 +583,8 @@ public class GhidraAnalysisService {
 				}
 			}
 			if (symbol == null) {
-				throw McpException.notFound(
-					"Variable '" + variableName + "' not found in " + f.getName());
+				// Mirror the rename fallback for decompiler-omitted database variables.
+				return setDatabaseVariableType(program, f, variableName, type);
 			}
 			HighSymbol target = symbol;
 			String oldType = target.getDataType() != null ? target.getDataType().getDisplayName()
@@ -574,6 +599,29 @@ public class GhidraAnalysisService {
 				return new VariableTypeSet(ref(f), variableName, oldType, type.getDisplayName());
 			});
 		});
+	}
+
+	private VariableTypeSet setDatabaseVariableType(Program program, Function f,
+			String variableName, DataType type) {
+		Variable target = databaseVariable(f, variableName);
+		if (target == null) {
+			throw McpException.notFound(
+				"Variable '" + variableName + "' not found in " + f.getName());
+		}
+		String oldType = target.getDataType() != null ? target.getDataType().getDisplayName() : null;
+		return write(program, "Set variable type", () -> {
+			target.setDataType(type, SourceType.USER_DEFINED);
+			return new VariableTypeSet(ref(f), variableName, oldType, type.getDisplayName());
+		});
+	}
+
+	private static Variable databaseVariable(Function f, String name) {
+		for (Variable variable : f.getAllVariables()) {
+			if (variable.getName().equals(name)) {
+				return variable;
+			}
+		}
+		return null;
 	}
 
 	public PrototypeSet setFunctionPrototype(Program program, String functionAddress,

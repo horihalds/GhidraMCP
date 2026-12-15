@@ -213,6 +213,23 @@ public class ProgramToolService {
 		});
 	}
 
+	public Object deleteMemoryBlock(Program program, String name) {
+		ToolSupport.require(name, "name");
+		return write(program, "Delete memory block", () -> {
+			MemoryBlock block = program.getMemory().getBlock(name);
+			if (block == null) {
+				throw McpException.notFound("Memory block not found: " + name);
+			}
+			Map<String, Object> info = new LinkedHashMap<>(blockInfo(block));
+			program.getMemory().removeBlock(block, TaskMonitor.DUMMY);
+			if (program.getMemory().getBlock(name) != null) {
+				throw McpException.failed("Memory block '" + name + "' could not be removed");
+			}
+			info.put("deleted", true);
+			return info;
+		});
+	}
+
 	public Object setMemoryBlock(Program program, String name, String newName, boolean read,
 			boolean write, boolean execute, String comment) {
 		ToolSupport.require(name, "name");
@@ -272,6 +289,9 @@ public class ProgramToolService {
 		return ToolSupport.map("name", block.getName(),
 			"start", block.getStart().toString(),
 			"end", block.getEnd().toString(),
+			"qualified_start", ToolSupport.qualifiedAddress(block.getStart()),
+			"qualified_end", ToolSupport.qualifiedAddress(block.getEnd()),
+			"address_space", block.getStart().getAddressSpace().getName(),
 			"size", block.getSize(),
 			"read", block.isRead(),
 			"write", block.isWrite(),

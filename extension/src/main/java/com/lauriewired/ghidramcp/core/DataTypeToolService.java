@@ -1,16 +1,22 @@
 package com.lauriewired.ghidramcp.core;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressOverflowException;
+import ghidra.program.model.data.Array;
 import ghidra.program.model.data.ArrayDataType;
 import ghidra.program.model.data.CategoryPath;
 import ghidra.program.model.data.Composite;
@@ -19,21 +25,29 @@ import ghidra.program.model.data.DataTypeComponent;
 import ghidra.program.model.data.DataTypeManager;
 import ghidra.program.model.data.Enum;
 import ghidra.program.model.data.EnumDataType;
+import ghidra.program.model.data.Pointer;
 import ghidra.program.model.data.PointerDataType;
 import ghidra.program.model.data.Structure;
 import ghidra.program.model.data.StructureDataType;
+import ghidra.program.model.data.TypeDef;
 import ghidra.program.model.data.Union;
 import ghidra.program.model.data.UnionDataType;
+import ghidra.program.model.listing.CodeUnit;
 import ghidra.program.model.listing.Data;
+import ghidra.program.model.listing.DataIterator;
 import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.symbol.SourceType;
+import ghidra.program.model.util.CodeUnitInsertionException;
 import ghidra.util.task.TaskMonitor;
 
 /**
  * Reference-compatible data type tools.
  */
 public class DataTypeToolService {
+
+	/** Bound on the data-item scan used to find composite-nested references. */
+	private static final int MAX_DATATYPE_REFERENCE_SCAN = 50_000;
 
 	private final ProgramProvider provider;
 
@@ -178,18 +192,8 @@ public class DataTypeToolService {
 				}
 				manager.remove(existing);
 			}
-			int requiredSize = requiredSize(program, fields);
-			StructureDataType structure = new StructureDataType(category, name, requiredSize, manager);
-			for (Field field : fields) {
-				DataType fieldType = resolveFieldType(program, field.type);
-				int length = field.size > 0 ? field.size : fieldType.getLength();
-				if (field.offset >= 0) {
-					structure.replaceAtOffset(field.offset, fieldType, length, field.name, field.comment);
-				}
-				else {
-					structure.add(fieldType, length, field.name, field.comment);
-				}
-			}
+			StructureDataType structure = new StructureDataType(category, name, 0, manager);
+			populateStructure(program, structure, fields);
 			DataType created = manager.addDataType(structure, null);
 			return ToolSupport.map("name", created.getName(), "path", created.getPathName(),
 				"size", created.getLength(), "field_count", fields.size());
@@ -233,8 +237,8 @@ public class DataTypeToolService {
 			DataType type = resolveFieldType(program, fieldType);
 			int length = type.getLength();
 			if (offset >= 0) {
-				if (structure.getLength() < offset + length) {
-					structure.growStructure(offset + length);
+				if (structure.getLength() < offset) {
+					structure.setLength(offset);
 				}
 				structure.insertAtOffset(offset, type, length, fieldName, comment);
 			}
@@ -294,8 +298,8 @@ public class DataTypeToolService {
 			int length = type.getLength();
 			if (newOffset >= 0 && newOffset != target.getOffset()) {
 				structure.delete(target.getOrdinal());
-				if (structure.getLength() < newOffset + length) {
-					structure.growStructure(newOffset + length);
+				if (structure.getLength() < newOffset) {
+					structure.setLength(newOffset);
 				}
 				structure.insertAtOffset(newOffset, type, length, name,
 					comment != null ? comment : target.getComment());
@@ -330,19 +334,8 @@ public class DataTypeToolService {
 			if (existing != null) {
 				manager.remove(existing);
 			}
-			int requiredSize = requiredSize(program, fields);
-			StructureDataType structure = new StructureDataType(category(categoryPath), name, requiredSize,
-				manager);
-			for (Field field : fields) {
-				DataType type = resolveFieldType(program, field.type);
-				int length = field.size > 0 ? field.size : type.getLength();
-				if (field.offset >= 0) {
-					structure.replaceAtOffset(field.offset, type, length, field.name, field.comment);
-				}
-				else {
-					structure.add(type, length, field.name, field.comment);
-				}
-			}
+			StructureDataType structure = new StructureDataType(category(categoryPath), name, 0, manager);
+			populateStructure(program, structure, fields);
 			DataType created = manager.addDataType(structure, null);
 			return ToolSupport.map("name", created.getName(), "size", created.getLength(),
 				"field_count", fields.size());
@@ -350,17 +343,60 @@ public class DataTypeToolService {
 	}
 
 	public Object applyDataType(Program program, String address, String typeName, boolean clearExisting) {
+		ToolSupport.require(typeName, "type_name");
 		Address addr = ToolSupport.address(program, address);
 		DataType type = ToolSupport.dataType(program, typeName);
 		return write(program, "Apply data type", () -> {
 			Listing listing = program.getListing();
 			int length = type.getLength();
-			if (clearExisting && length > 0) {
-				listing.clearCodeUnits(addr, addr.add(length - 1L), false);
+			Address end = addr;
+			if (length > 0) {
+				try {
+					end = addr.addNoWrap(length - 1L);
+				}
+				catch (AddressOverflowException e) {
+					throw McpException.invalidParameter("Data type " + type.getDisplayName()
+						+ " extends beyond the address space at " + addr);
+				}
 			}
-			Data data = listing.createData(addr, type);
-			return ToolSupport.map("address", addr.toString(), "type", type.getDisplayName(),
-				"size", data != null ? data.getLength() : type.getLength());
+			Data previous = listing.getDataContaining(addr);
+			if (clearExisting) {
+				// A code unit is atomic: replacing part of an existing item requires clearing the
+				// whole item, not just the range covered by the new type.
+				Address clearStart = addr;
+				Address clearEnd = end;
+				CodeUnit containing = previous;
+				if (containing == null) {
+					containing = listing.getCodeUnitContaining(addr);
+				}
+				if (containing != null) {
+					clearStart = Address.min(clearStart, containing.getMinAddress());
+					clearEnd = Address.max(clearEnd, containing.getMaxAddress());
+				}
+				listing.clearCodeUnits(clearStart, clearEnd, false);
+			}
+			Data data;
+			try {
+				data = listing.createData(addr, type);
+			}
+			catch (CodeUnitInsertionException e) {
+				throw McpException.failed("Cannot apply " + type.getDisplayName() + " at " + addr
+					+ ": " + e.getMessage(), e);
+			}
+			if (data == null) {
+				throw McpException.failed("Failed to create data of type " + type.getDisplayName()
+					+ " at " + addr);
+			}
+			Map<String, Object> result = new LinkedHashMap<>();
+			result.put("address", addr.toString());
+			result.put("type", data.getDataType().getDisplayName());
+			result.put("size", data.getLength());
+			if (previous != null) {
+				result.put("previous_type", previous.getDataType().getDisplayName());
+				result.put("previous_size", previous.getLength());
+			}
+			result.put("cleared", clearExisting);
+			return result;
 		});
 	}
 
@@ -372,19 +408,114 @@ public class DataTypeToolService {
 			if (type == null) {
 				throw McpException.notFound("Data type not found: " + typeName);
 			}
-			// Report references so destructive deletion is visible.
-			var users = manager.getDataTypesContaining(type);
-			if (!force && !users.isEmpty()) {
-				List<String> names = new ArrayList<>();
-				for (DataType user : users) {
-					names.add(user.getPathName());
-				}
-				throw McpException.conflict("Type is referenced by " + names + "; pass force=true to delete");
-			}
 			String path = type.getPathName();
+			// Report references so destructive deletion is visible.
+			List<String> typeReferences = new ArrayList<>();
+			for (DataType user : manager.getDataTypesContaining(type)) {
+				typeReferences.add(user.getPathName());
+			}
+			// Index the types that reference the target so data-item checks are a cheap path
+			// lookup instead of a recursive walk for every defined item.
+			Set<String> referencingPaths = referencingTypePaths(manager, type);
+			List<Data> dataReferences = new ArrayList<>();
+			int scanned = 0;
+			boolean scanTruncated = false;
+			DataIterator data = program.getListing().getDefinedData(true);
+			while (data.hasNext()) {
+				if (scanned >= MAX_DATATYPE_REFERENCE_SCAN) {
+					scanTruncated = true;
+					break;
+				}
+				Data item = data.next();
+				scanned++;
+				if (dataReferencesType(item, type, referencingPaths)) {
+					dataReferences.add(item);
+					if (!force) {
+						break;
+					}
+				}
+			}
+			List<String> references = new ArrayList<>(typeReferences);
+			for (Data item : dataReferences) {
+				references.add(item.getAddress().toString());
+			}
+			if (!force && !references.isEmpty()) {
+				throw McpException.typeInUse("Type is referenced by " + references
+					+ "; pass force=true to delete");
+			}
+			if (!force && scanTruncated) {
+				throw McpException.failed("Stopped after scanning " + MAX_DATATYPE_REFERENCE_SCAN
+					+ " data items; cannot confirm the type is unreferenced. Pass force=true to "
+					+ "delete it anyway");
+			}
+			// Clear composite data items that nest the type. Clearing them also prevents the
+			// type from reappearing when a later apply_data_type resolves the stale reference.
+			List<String> cleared = new ArrayList<>();
+			if (force) {
+				Listing listing = program.getListing();
+				for (Data item : dataReferences) {
+					listing.clearCodeUnits(item.getMinAddress(), item.getMaxAddress(), false);
+					cleared.add(item.getMinAddress().toString());
+				}
+			}
 			boolean removed = manager.remove(type);
-			return ToolSupport.map("type", path, "deleted", removed, "force", force);
+			if (!removed) {
+				throw McpException.failed("Data type '" + path + "' could not be removed");
+			}
+			DataType remaining = ToolSupport.findType(manager, path);
+			if (remaining != null || manager.contains(type)) {
+				throw McpException.failed("Data type '" + path
+					+ "' is still reachable after deletion; references remain");
+			}
+			Map<String, Object> result = new LinkedHashMap<>();
+			result.put("type", path);
+			result.put("deleted", true);
+			result.put("force", force);
+			result.put("references", references);
+			result.put("cleared_data", cleared);
+			result.put("cleared_count", cleared.size());
+			result.put("referencing_types", typeReferences);
+			result.put("scanned_data", scanned);
+			result.put("scan_limit", MAX_DATATYPE_REFERENCE_SCAN);
+			result.put("scan_truncated", scanTruncated);
+			return result;
 		});
+	}
+
+	/**
+	 * Returns the target path plus every managed type that references it directly or through
+	 * composite fields, arrays, or pointers.
+	 */
+	private static Set<String> referencingTypePaths(DataTypeManager manager, DataType target) {
+		Set<String> paths = new HashSet<>();
+		paths.add(target.getPathName());
+		var iterator = manager.getAllDataTypes();
+		while (iterator.hasNext()) {
+			DataType candidate = iterator.next();
+			if (candidate.getPathName().equals(target.getPathName())) {
+				continue;
+			}
+			if (typeUsesType(candidate, target, identitySet())) {
+				paths.add(candidate.getPathName());
+			}
+		}
+		return paths;
+	}
+
+	/** Fast reference check using the type index, with a walk for dynamic pointer/array types. */
+	private static boolean dataReferencesType(Data data, DataType target, Set<String> referencingPaths) {
+		DataType candidate = data.getDataType();
+		if (candidate == null) {
+			return false;
+		}
+		if (referencingPaths.contains(candidate.getPathName())) {
+			return true;
+		}
+		if (candidate instanceof Pointer || candidate instanceof Array
+				|| candidate instanceof TypeDef) {
+			return typeUsesType(candidate, target, identitySet());
+		}
+		return false;
 	}
 
 	public Object renameDataType(Program program, String oldName, String newName) {
@@ -476,24 +607,59 @@ public class DataTypeToolService {
 		return type;
 	}
 
-	private static int requiredSize(Program program, List<Field> fields) {
-		int size = 0;
-		boolean explicit = false;
+	private static void populateStructure(Program program, StructureDataType structure,
+			List<Field> fields) {
+		int next = 0;
 		for (Field field : fields) {
-			if (field.offset >= 0) {
-				explicit = true;
-				int length = field.size > 0 ? field.size
-						: resolveFieldType(program, field.type).getLength();
-				size = Math.max(size, field.offset + length);
+			DataType fieldType = resolveFieldType(program, field.type);
+			int length = field.size > 0 ? field.size : fieldType.getLength();
+			int offset = field.offset >= 0 ? field.offset : next;
+			// getLength() reports 1 for a not-yet-defined structure whose internal length is 0,
+			// so an empty structure must be sized explicitly before the first replaceAtOffset.
+			int required = Math.max(offset + length, offset + 1);
+			if (structure.isZeroLength() || structure.getLength() < required) {
+				structure.setLength(required);
+			}
+			structure.replaceAtOffset(offset, fieldType, length, field.name, field.comment);
+			next = Math.max(next, offset + length);
+		}
+	}
+
+	/**
+	 * Returns true when {@code candidate} is the target type or references it through a pointer,
+	 * array, typedef, or composite field. Cycles are pruned with an identity set.
+	 */
+	private static boolean typeUsesType(DataType candidate, DataType target, Set<DataType> visited) {
+		if (candidate == null || target == null) {
+			return false;
+		}
+		if (candidate.isEquivalent(target) || candidate.getPathName().equals(target.getPathName())) {
+			return true;
+		}
+		if (!visited.add(candidate)) {
+			return false;
+		}
+		if (candidate instanceof Pointer pointer) {
+			return typeUsesType(pointer.getDataType(), target, visited);
+		}
+		if (candidate instanceof Array array) {
+			return typeUsesType(array.getDataType(), target, visited);
+		}
+		if (candidate instanceof TypeDef typeDef) {
+			return typeUsesType(typeDef.getDataType(), target, visited);
+		}
+		if (candidate instanceof Composite composite) {
+			for (DataTypeComponent component : composite.getDefinedComponents()) {
+				if (typeUsesType(component.getDataType(), target, visited)) {
+					return true;
+				}
 			}
 		}
-		if (explicit) {
-			return size;
-		}
-		for (Field field : fields) {
-			size += field.size > 0 ? field.size : resolveFieldType(program, field.type).getLength();
-		}
-		return size;
+		return false;
+	}
+
+	private static Set<DataType> identitySet() {
+		return Collections.newSetFromMap(new IdentityHashMap<>());
 	}
 
 	/** A parsed structure field. */

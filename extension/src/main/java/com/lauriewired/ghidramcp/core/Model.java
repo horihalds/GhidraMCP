@@ -21,13 +21,14 @@ public final class Model {
 	public record ProgramInfo(String name, String projectPath, String executablePath,
 			String executableFormat, String languageId, String compilerSpec, String processor,
 			String endian, int pointerSize, String imageBase, String minAddress, String maxAddress,
-			long memorySize, int functionCount, int externalFunctionCount,
+			long memorySize, int functionCount, int externalFunctionCount, int totalFunctionCount,
 			List<String> entryPoints, String md5,
 			String sha256) {
 	}
 
-	public record Segment(String name, String start, String end, long size, String permissions,
-			boolean initialized) {
+	public record Segment(String name, String start, String end, String qualifiedStart,
+			String qualifiedEnd, String addressSpace, long size, String permissions,
+			boolean initialized, boolean overlay) {
 	}
 
 	public record SymbolRef(String name, String address, String namespace) {

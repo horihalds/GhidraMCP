@@ -44,10 +44,47 @@ import ghidra.util.task.TaskMonitor;
  */
 public class AnalysisToolService {
 
+	private static final double SIMILARITY_THRESHOLD = 0.6;
+	private static final int MAX_SIMILARITY_SIGNATURE_CHARS = 2048;
+	private static final int MAX_SIMILARITY_CANDIDATES = 500;
+
+	private static final Pattern IPV4_PATTERN =
+		Pattern.compile("(?:\\d{1,3}\\.){3}\\d{1,3}");
+
+	// Paths are matched before the generic domain alternative so a path such as
+	// /lib64/ld-linux-x86-64.so.2 is not reduced to the domain-looking "ld-linux-x86-64.so".
 	private static final Pattern IOC_PATTERN = Pattern.compile(
-		"(?i)(https?://[^\\s\"']+|\\\\\\\\(?:[\\w.-]+\\\\[\\w.$-]+)|(?:\\b\\d{1,3}\\.){3}\\d{1,3}\\b|"
-			+ "\\b[a-z0-9][a-z0-9.-]+\\.[a-z]{2,6}\\b|[A-Za-z]:\\\\[^\\s\"']+|/"
-			+ "(?:etc|tmp|var|home|usr|bin|proc)/[^\\s\"']*)");
+		"(?i)(https?://[^\\s\"']+"                         // URL
+			+ "|\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b"           // IPv4
+			+ "|\\\\{2}[^\\s\"']+"                          // UNC / Windows share
+			+ "|[A-Za-z]:\\\\[^\\s\"']+"                    // Windows drive path
+			+ "|(?<![A-Za-z0-9])(?:/[A-Za-z0-9._@+-]+){2,}/?" // Unix absolute path
+			+ "|\\b[a-z0-9][a-z0-9.-]+\\.[a-z]{2,24}\\b)"); // generic domain
+
+	private record TechniqueRule(String label, String technique, Pattern pattern) {
+	}
+
+	private static final List<TechniqueRule> ANTI_ANALYSIS_RULES = List.of(
+		rule("IsDebuggerPresent", "anti_debug", "\\bIsDebuggerPresent\\b"),
+		rule("CheckRemoteDebuggerPresent", "anti_debug", "\\bCheckRemoteDebuggerPresent\\b"),
+		rule("NtQueryInformationProcess", "anti_debug", "\\bNtQueryInformationProcess\\b"),
+		rule("OutputDebugString", "anti_debug", "\\bOutputDebugString[AW]?\\b"),
+		rule("ptrace", "anti_debug", "\\bptrace\\b"),
+		rule("VirtualBox", "anti_vm", "\\bVirtualBox\\w*"),
+		rule("VMware", "anti_vm", "\\bVMware\\w*"),
+		rule("vbox", "anti_vm", "\\bVBox\\w*"),
+		rule("sandbox", "anti_vm", "\\bSandbox\\w*"),
+		rule("GetTickCount", "timing", "\\bGetTickCount\\w*"),
+		rule("QueryPerformanceCounter", "timing", "\\bQueryPerformanceCounter\\b"),
+		rule("rdtsc", "timing", "\\brdtsc\\b"),
+		rule("Sleep", "evasion", "\\bSleep(?:Ex)?\\b"),
+		rule("NtSetInformationThread", "evasion", "\\bNtSetInformationThread\\b"),
+		rule("SetUnhandledExceptionFilter", "evasion", "\\bSetUnhandledExceptionFilter\\b"));
+
+	private static TechniqueRule rule(String label, String technique, String regex) {
+		return new TechniqueRule(label, technique,
+			Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+	}
 
 	private final ProgramProvider provider;
 	private final CoreToolService core;
@@ -236,36 +273,65 @@ public class AnalysisToolService {
 		}
 		List<Map<String, Object>> rows = new ArrayList<>();
 		Set<String> targetAddresses = new LinkedHashSet<>();
+		List<String> targetSignatures = new ArrayList<>();
 		for (Function target : targets) {
 			targetAddresses.add(target.getEntryPoint().toString());
+			targetSignatures.add(opcodeSignature(program, target, MAX_SIMILARITY_SIGNATURE_CHARS));
 		}
+		int compared = 0;
+		boolean truncated = false;
 		for (Function candidate : program.getFunctionManager().getFunctions(true)) {
 			if (candidate.isExternal() || targetAddresses.contains(candidate.getEntryPoint().toString())) {
 				continue;
 			}
-			for (Function target : targets) {
-				double score = similarity(program, target, candidate);
-				if (score >= 0.6) {
-					rows.add(ToolSupport.map("source", target.getName(true),
-						"source_address", target.getEntryPoint().toString(),
-						"candidate", candidate.getName(true),
-						"candidate_address", candidate.getEntryPoint().toString(),
-						"score", Math.round(score * 1000.0) / 1000.0));
+			if (compared >= MAX_SIMILARITY_CANDIDATES) {
+				truncated = true;
+				break;
+			}
+			String candidateSignature =
+				opcodeSignature(program, candidate, MAX_SIMILARITY_SIGNATURE_CHARS);
+			if (!candidateSignature.isEmpty()) {
+				for (int i = 0; i < targets.size(); i++) {
+					String targetSignature = targetSignatures.get(i);
+					if (targetSignature.isEmpty()) {
+						continue;
+					}
+					int max = Math.max(targetSignature.length(), candidateSignature.length());
+					int min = Math.min(targetSignature.length(), candidateSignature.length());
+					// |len(a)-len(b)| is a lower bound on Levenshtein distance, so this upper
+					// bound on the score safely skips dissimilar sizes without a full DP pass.
+					if (max == 0
+							|| 1.0 - ((double) (max - min) / max) < SIMILARITY_THRESHOLD) {
+						continue;
+					}
+					double score = similarity(targetSignature, candidateSignature);
+					if (score >= SIMILARITY_THRESHOLD) {
+						Function target = targets.get(i);
+						rows.add(ToolSupport.map("source", target.getName(true),
+							"source_address", target.getEntryPoint().toString(),
+							"candidate", candidate.getName(true),
+							"candidate_address", candidate.getEntryPoint().toString(),
+							"score", Math.round(score * 1000.0) / 1000.0));
+					}
 				}
 			}
+			compared++;
 		}
 		rows.sort((a, b) -> Double.compare((Double) b.get("score"), (Double) a.get("score")));
-		return ToolSupport.paged("similar_functions", rows, offset, limit);
+		Map<String, Object> result = ToolSupport.paged("similar_functions", rows, offset, limit);
+		result.put("candidates_compared", compared);
+		result.put("candidate_limit", MAX_SIMILARITY_CANDIDATES);
+		result.put("signature_limit", MAX_SIMILARITY_SIGNATURE_CHARS);
+		result.put("truncated", truncated);
+		return result;
 	}
 
-	private double similarity(Program program, Function a, Function b) {
-		String sa = opcodeSignature(program, a);
-		String sb = opcodeSignature(program, b);
-		if (sa.isEmpty() || sb.isEmpty()) {
+	private static double similarity(String a, String b) {
+		if (a.isEmpty() || b.isEmpty()) {
 			return 0;
 		}
-		int distance = levenshtein(sa, sb);
-		int max = Math.max(sa.length(), sb.length());
+		int distance = levenshtein(a, b);
+		int max = Math.max(a.length(), b.length());
 		return 1.0 - ((double) distance / max);
 	}
 
@@ -540,17 +606,13 @@ public class AnalysisToolService {
 	}
 
 	public Object findAntiAnalysisTechniques(Program program, int offset, int limit) {
-		List<String> suspicious = List.of("IsDebuggerPresent", "CheckRemoteDebuggerPresent",
-			"NtQueryInformationProcess", "OutputDebugString", "ptrace", "VirtualBox",
-			"VMware", "vbox", "sandbox", "GetTickCount", "QueryPerformanceCounter",
-			"rdtsc", "Sleep", "NtSetInformationThread", "SetUnhandledExceptionFilter");
 		List<Map<String, Object>> rows = new ArrayList<>();
 		for (Symbol symbol : program.getSymbolTable().getExternalSymbols()) {
-			for (String needle : suspicious) {
-				if (symbol.getName().toLowerCase(Locale.ROOT).contains(needle.toLowerCase(Locale.ROOT))) {
+			for (TechniqueRule rule : ANTI_ANALYSIS_RULES) {
+				if (rule.pattern().matcher(symbol.getName()).find()) {
 					rows.add(ToolSupport.map("type", "import", "name", symbol.getName(),
 						"address", symbol.getAddress().toString(),
-						"technique", technique(symbol.getName())));
+						"technique", rule.technique()));
 				}
 			}
 		}
@@ -559,29 +621,15 @@ public class AnalysisToolService {
 		while (data.hasNext() && scanned++ < 20000) {
 			Data item = data.next();
 			String value = item.getValue() != null ? item.getValue().toString() : "";
-			for (String needle : suspicious) {
-				if (value.toLowerCase(Locale.ROOT).contains(needle.toLowerCase(Locale.ROOT))) {
-					rows.add(ToolSupport.map("type", "string", "name", needle,
+			for (TechniqueRule rule : ANTI_ANALYSIS_RULES) {
+				if (rule.pattern().matcher(value).find()) {
+					rows.add(ToolSupport.map("type", "string", "name", rule.label(),
 						"address", item.getAddress().toString(), "value", value,
-						"technique", technique(needle)));
+						"technique", rule.technique()));
 				}
 			}
 		}
 		return ToolSupport.paged("techniques", rows, offset, limit);
-	}
-
-	private static String technique(String name) {
-		String lower = name.toLowerCase(Locale.ROOT);
-		if (lower.contains("debug") || lower.contains("ptrace")) {
-			return "anti_debug";
-		}
-		if (lower.contains("vm") || lower.contains("vbox") || lower.contains("sandbox")) {
-			return "anti_vm";
-		}
-		if (lower.contains("tick") || lower.contains("performance") || lower.contains("rdtsc")) {
-			return "timing";
-		}
-		return "evasion";
 	}
 
 	public Object analyzeApiCallChains(Program program, int offset, int limit) {
@@ -654,16 +702,24 @@ public class AnalysisToolService {
 
 	private static String iocType(String value) {
 		String lower = value.toLowerCase(Locale.ROOT);
-		if (lower.startsWith("http")) {
+		if (lower.startsWith("http://") || lower.startsWith("https://")) {
 			return "url";
 		}
-		if (lower.matches("(?:\\d{1,3}\\.){3}\\d{1,3}")) {
+		if (IPV4_PATTERN.matcher(value).matches()) {
 			return "ipv4";
 		}
-		if (lower.contains(".")) {
-			return "domain";
+		// Windows paths: drive-qualified (C:\...) or UNC (\\server\share).
+		if (lower.startsWith("\\\\")) {
+			return "path";
 		}
-		return "path";
+		if (lower.length() >= 3 && Character.isLetter(lower.charAt(0))
+				&& lower.charAt(1) == ':' && (lower.charAt(2) == '\\' || lower.charAt(2) == '/')) {
+			return "path";
+		}
+		if (value.startsWith("/")) {
+			return "path";
+		}
+		return "domain";
 	}
 
 	public Object getFunctionDocumentation(Program program, String function) {
@@ -819,11 +875,19 @@ public class AnalysisToolService {
 	}
 
 	private String opcodeSignature(Program program, Function function) {
+		return opcodeSignature(program, function, Integer.MAX_VALUE);
+	}
+
+	private String opcodeSignature(Program program, Function function, int maxChars) {
 		StringBuilder builder = new StringBuilder();
 		InstructionIterator iterator = program.getListing().getInstructions(function.getBody(), true);
 		while (iterator.hasNext()) {
 			Instruction instruction = iterator.next();
-			builder.append(instruction.getMnemonicString());
+			String mnemonic = instruction.getMnemonicString();
+			if (builder.length() + mnemonic.length() + 1 > maxChars) {
+				break;
+			}
+			builder.append(mnemonic);
 			builder.append('|');
 		}
 		return builder.toString();

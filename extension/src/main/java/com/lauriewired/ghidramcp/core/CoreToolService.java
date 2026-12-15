@@ -1,7 +1,9 @@
 package com.lauriewired.ghidramcp.core;
 
+import java.io.ByteArrayInputStream;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -20,10 +22,14 @@ import com.google.gson.JsonParser;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
+import ghidra.app.util.PseudoDisassembler;
+import ghidra.app.util.PseudoDisassemblerContext;
+import ghidra.app.util.PseudoInstruction;
 import ghidra.app.util.parser.FunctionSignatureParser;
 import ghidra.app.cmd.function.ApplyFunctionSignatureCmd;
 import ghidra.app.cmd.function.FunctionRenameOption;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressOverflowException;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.data.DataType;
@@ -31,9 +37,12 @@ import ghidra.program.model.data.DataTypeConflictHandler;
 import ghidra.program.model.data.DataTypeManager;
 import ghidra.program.model.data.FunctionDefinitionDataType;
 import ghidra.program.model.data.Pointer;
+import ghidra.program.model.lang.InsufficientBytesException;
+import ghidra.program.model.lang.InstructionPrototype;
 import ghidra.program.model.lang.Language;
 import ghidra.program.model.lang.PrototypeModel;
 import ghidra.program.model.lang.Register;
+import ghidra.program.model.lang.UnknownInstructionException;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.DataIterator;
@@ -47,6 +56,7 @@ import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.listing.Variable;
 import ghidra.program.model.listing.VariableStorage;
+import ghidra.program.model.mem.ByteMemBufferImpl;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighFunctionDBUtil;
@@ -310,7 +320,26 @@ public class CoreToolService {
 	}
 
 	public Object getFunctionCount(Program program) {
-		return Map.of("count", program.getFunctionManager().getFunctionCount());
+		// "count" means functions defined in the program's memory, matching get_metadata and
+		// list_program_items(kind="methods"). External/import functions are reported separately.
+		int internal = 0;
+		var functions = program.getFunctionManager().getFunctions(true);
+		while (functions.hasNext()) {
+			functions.next();
+			internal++;
+		}
+		int external = 0;
+		var externalFunctions = program.getFunctionManager().getExternalFunctions();
+		while (externalFunctions.hasNext()) {
+			externalFunctions.next();
+			external++;
+		}
+		Map<String, Object> result = new LinkedHashMap<>();
+		result.put("count", internal);
+		result.put("function_count", internal);
+		result.put("external_function_count", external);
+		result.put("total_function_count", internal + external);
+		return result;
 	}
 
 	public Object listProgramItems(Program program, String kind, int offset, int limit) {
@@ -356,9 +385,12 @@ public class CoreToolService {
 				for (MemoryBlock block : program.getMemory().getBlocks()) {
 					rows.add(ToolSupport.map("name", block.getName(),
 						"start", block.getStart().toString(), "end", block.getEnd().toString(),
+						"qualified_start", ToolSupport.qualifiedAddress(block.getStart()),
+						"qualified_end", ToolSupport.qualifiedAddress(block.getEnd()),
+						"address_space", block.getStart().getAddressSpace().getName(),
 						"size", block.getSize(), "readable", block.isRead(),
 						"writable", block.isWrite(), "executable", block.isExecute(),
-						"initialized", block.isInitialized()));
+						"initialized", block.isInitialized(), "overlay", block.isOverlay()));
 				}
 			}
 			case "data_items" -> {
@@ -384,7 +416,9 @@ public class CoreToolService {
 						ExternalLocation location = locations.next();
 						rows.add(ToolSupport.map("name", location.getLabel(),
 							"library", library,
-							"address", location.getAddress() != null ? location.getAddress().toString() : null,
+							"address", ToolSupport.str(location.getAddress()),
+							"external_space_address", ToolSupport.str(location.getExternalSpaceAddress()),
+							"resolved", location.getAddress() != null,
 							"original_imported_name", location.getOriginalImportedName()));
 					}
 				}
@@ -404,8 +438,14 @@ public class CoreToolService {
 		List<Map<String, Object>> rows = new ArrayList<>();
 		DataIterator data = program.getListing().getDefinedData(true);
 		int scanned = 0;
-		while (data.hasNext() && scanned++ < MAX_STRING_SCAN) {
+		boolean truncated = false;
+		while (data.hasNext()) {
+			if (scanned >= MAX_STRING_SCAN) {
+				truncated = true;
+				break;
+			}
 			Data item = data.next();
+			scanned++;
 			if (!isStringType(item.getDataType())) {
 				continue;
 			}
@@ -419,7 +459,7 @@ public class CoreToolService {
 			rows.add(ToolSupport.map("address", item.getAddress().toString(), "value", value,
 				"type", item.getDataType().getDisplayName(), "length", item.getLength()));
 		}
-		return ToolSupport.paged("strings", rows, offset, limit);
+		return withScanInfo(ToolSupport.paged("strings", rows, offset, limit), scanned, truncated);
 	}
 
 	public Object searchStrings(Program program, String pattern, boolean regex, int offset, int limit) {
@@ -437,8 +477,14 @@ public class CoreToolService {
 		List<Map<String, Object>> rows = new ArrayList<>();
 		DataIterator data = program.getListing().getDefinedData(true);
 		int scanned = 0;
-		while (data.hasNext() && scanned++ < MAX_STRING_SCAN) {
+		boolean truncated = false;
+		while (data.hasNext()) {
+			if (scanned >= MAX_STRING_SCAN) {
+				truncated = true;
+				break;
+			}
 			Data item = data.next();
+			scanned++;
 			if (!isStringType(item.getDataType())) {
 				continue;
 			}
@@ -448,7 +494,15 @@ public class CoreToolService {
 					"type", item.getDataType().getDisplayName(), "length", item.getLength()));
 			}
 		}
-		return ToolSupport.paged("strings", rows, offset, limit);
+		return withScanInfo(ToolSupport.paged("strings", rows, offset, limit), scanned, truncated);
+	}
+
+	private static Map<String, Object> withScanInfo(Map<String, Object> result, int scanned,
+			boolean truncated) {
+		result.put("scanned", scanned);
+		result.put("scan_limit", MAX_STRING_SCAN);
+		result.put("truncated", truncated);
+		return result;
 	}
 
 	public Object listGlobals(Program program, String filter, String typeFilter, int minXrefs,
@@ -552,34 +606,45 @@ public class CoreToolService {
 	}
 
 	public Object getExternalLocation(Program program, String address, String name, String library) {
-		ExternalManager manager = program.getExternalManager();
+		boolean byAddress = address != null && !address.isBlank();
+		boolean byName = name != null && !name.isBlank();
+		boolean byLibrary = library != null && !library.isBlank();
+		List<ExternalLocation> all = allExternalLocations(program);
 		List<Map<String, Object>> rows = new ArrayList<>();
-		if (address != null && !address.isEmpty()) {
-			Address addr = ToolSupport.address(program, address);
-			var locations = manager.getExternalLocations(addr);
-			while (locations.hasNext()) {
-				rows.add(externalLocation(locations.next()));
-			}
-		}
-		if (name != null && !name.isEmpty()) {
-			for (String lib : manager.getExternalLibraryNames()) {
-				var locations = manager.getExternalLocations(lib);
-				while (locations.hasNext()) {
-					ExternalLocation location = locations.next();
-					if (location.getLabel().equals(name)
-							&& (library == null || library.isEmpty() || library.equals(lib))) {
-						rows.add(externalLocation(location));
-					}
+		Set<String> seen = new LinkedHashSet<>();
+
+		if (byAddress) {
+			Address target = ToolSupport.address(program, address);
+			// The manager's address index only matches resolved locations: it compares the
+			// requested address against ExternalLocation.getAddress(), which is null for an
+			// unresolved import. Fall back to the EXTERNAL-space address (EXTERNAL:00000001)
+			// so unresolved locations remain queryable.
+			for (ExternalLocation location : all) {
+				if (matchesAddress(target, location)) {
+					addExternalLocation(rows, seen, location);
 				}
 			}
 		}
-		if (rows.isEmpty() && name != null && !name.isEmpty()) {
-			for (String lib : manager.getExternalLibraryNames()) {
-				var locations = manager.getExternalLocations(lib);
-				while (locations.hasNext()) {
-					ExternalLocation location = locations.next();
-					if (location.getLabel().contains(name)) {
-						rows.add(externalLocation(location));
+		if (!byName && byLibrary) {
+			for (ExternalLocation location : all) {
+				if (library.equalsIgnoreCase(location.getLibraryName())) {
+					addExternalLocation(rows, seen, location);
+				}
+			}
+		}
+		if (byName) {
+			for (ExternalLocation location : all) {
+				if (matchesName(name, location) && matchesLibrary(library, location)) {
+					addExternalLocation(rows, seen, location);
+				}
+			}
+			if (rows.isEmpty()) {
+				// Preserve the historical partial-name fallback for callers that pass a
+				// fragment of the symbol name.
+				for (ExternalLocation location : all) {
+					String label = location.getLabel();
+					if (label != null && label.contains(name) && matchesLibrary(library, location)) {
+						addExternalLocation(rows, seen, location);
 					}
 				}
 			}
@@ -587,10 +652,50 @@ public class CoreToolService {
 		return Map.of("locations", rows, "count", rows.size());
 	}
 
+	private List<ExternalLocation> allExternalLocations(Program program) {
+		ExternalManager manager = program.getExternalManager();
+		List<ExternalLocation> locations = new ArrayList<>();
+		SymbolIterator symbols = program.getSymbolTable().getExternalSymbols();
+		while (symbols.hasNext()) {
+			ExternalLocation location = manager.getExternalLocation(symbols.next());
+			if (location != null) {
+				locations.add(location);
+			}
+		}
+		return locations;
+	}
+
+	private boolean matchesAddress(Address target, ExternalLocation location) {
+		return target.equals(location.getAddress()) || target.equals(location.getExternalSpaceAddress());
+	}
+
+	private boolean matchesName(String wanted, ExternalLocation location) {
+		return wanted.equals(location.getLabel()) || wanted.equals(location.getOriginalImportedName());
+	}
+
+	private boolean matchesLibrary(String library, ExternalLocation location) {
+		return library == null || library.isBlank() || library.equalsIgnoreCase(location.getLibraryName());
+	}
+
+	private void addExternalLocation(List<Map<String, Object>> rows, Set<String> seen,
+			ExternalLocation location) {
+		Address external = location.getExternalSpaceAddress();
+		String key = external != null ? external.toString()
+				: location.getLibraryName() + "::" + location.getLabel();
+		if (seen.add(key)) {
+			rows.add(externalLocation(location));
+		}
+	}
+
 	private Map<String, Object> externalLocation(ExternalLocation location) {
+		Address resolved = location.getAddress();
+		Address external = location.getExternalSpaceAddress();
 		return ToolSupport.map("name", location.getLabel(),
 			"library", location.getLibraryName(),
-			"address", location.getAddress() != null ? location.getAddress().toString() : null,
+			"address", ToolSupport.str(resolved),
+			"external_space_address", ToolSupport.str(external),
+			"address_space", ToolSupport.spaceName(external),
+			"resolved", resolved != null,
 			"original_imported_name", location.getOriginalImportedName(),
 			"is_function", location.isFunction(),
 			"type", location.getDataType() != null ? location.getDataType().getDisplayName() : null);
@@ -768,31 +873,176 @@ public class CoreToolService {
 		return base.disassemble(program, address, offset, limit);
 	}
 
-	public Object disassembleBytes(Program program, String address, String bytesHex, int count) {
+	public Object disassembleBytes(Program program, String address, String bytesHex, int count,
+			boolean patch) {
 		Address start = ToolSupport.address(program, address);
 		byte[] bytes = parseBytes(bytesHex, count);
-		return write(program, "Disassemble bytes", () -> {
-			MemoryBlock block = program.getMemory().getBlock(start);
-			if (block == null || !block.isInitialized()) {
-				String name = "mcp_bytes_" + start.toString();
-				MemoryBlock created = program.getMemory().createInitializedBlock(name, start,
-					new java.io.ByteArrayInputStream(bytes), bytes.length, TaskMonitor.DUMMY, true);
-				created.setExecute(true);
+		if (bytes.length == 0) {
+			throw McpException.invalidParameter("bytes must contain at least one byte");
+		}
+		if (!patch) {
+			return disassembleTransient(program, start, bytes);
+		}
+		return write(program, "Patch and disassemble bytes",
+			() -> patchAndDisassemble(program, start, bytes));
+	}
+
+	/** Decodes the supplied bytes without writing memory or creating code units. */
+	private Object disassembleTransient(Program program, Address start, byte[] bytes) {
+		List<Map<String, Object>> rows = new ArrayList<>();
+		int offset = 0;
+		String stop = null;
+		while (offset < bytes.length) {
+			Address address;
+			try {
+				address = start.addNoWrap(offset);
 			}
-			else {
-				program.getMemory().setBytes(start, bytes);
+			catch (AddressOverflowException e) {
+				stop = "address overflow";
+				break;
 			}
-			DisassembleCommand command = new DisassembleCommand(start,
-				new AddressSet(start, start.add(bytes.length - 1L)), true);
-			command.applyTo(program, TaskMonitor.DUMMY);
-			List<Map<String, Object>> rows = new ArrayList<>();
-			InstructionIterator iterator = program.getListing().getInstructions(
-				new AddressSet(start, start.add(bytes.length - 1L)), true);
-			while (iterator.hasNext()) {
-				rows.add(ToolSupport.instruction(program, iterator.next()));
+			PseudoDisassemblerContext context =
+				new PseudoDisassemblerContext(program.getProgramContext());
+			Address decodeAddress =
+				PseudoDisassembler.setTargetContextForDisassembly(context, address);
+			try {
+				context.flowStart(decodeAddress);
+				// Parse directly from the supplied bytes so the target does not need to be in
+				// mapped or executable memory.
+				byte[] slice = Arrays.copyOfRange(bytes, offset, bytes.length);
+				ByteMemBufferImpl buffer = new ByteMemBufferImpl(decodeAddress, slice,
+					program.getLanguage().isBigEndian());
+				InstructionPrototype prototype =
+					program.getLanguage().parse(buffer, context, false);
+				PseudoInstruction instruction = new PseudoInstruction(program, decodeAddress,
+					prototype, buffer, context);
+				rows.add(pseudoInstructionInfo(instruction));
+				int length = instruction.getLength();
+				if (length <= 0) {
+					stop = "zero-length instruction";
+					break;
+				}
+				offset += length;
 			}
-			return Map.of("address", start.toString(), "count", rows.size(), "instructions", rows);
-		});
+			catch (InsufficientBytesException e) {
+				stop = "insufficient bytes";
+				break;
+			}
+			catch (UnknownInstructionException e) {
+				stop = "unknown instruction";
+				break;
+			}
+			catch (AddressOverflowException e) {
+				stop = "address overflow";
+				break;
+			}
+			finally {
+				context.flowEnd(decodeAddress);
+			}
+		}
+		Map<String, Object> result = new LinkedHashMap<>();
+		result.put("address", start.toString());
+		result.put("patched", false);
+		result.put("count", rows.size());
+		result.put("instructions", rows);
+		result.put("bytes_consumed", offset);
+		result.put("bytes_total", bytes.length);
+		result.put("complete", offset == bytes.length);
+		if (stop != null) {
+			result.put("stop_reason", stop);
+		}
+		try {
+			result.put("next_address", start.addNoWrap(offset).toString());
+		}
+		catch (AddressOverflowException e) {
+			result.put("next_address", null);
+		}
+		return result;
+	}
+
+	/** Writes the supplied bytes and disassembles them in place. Destructive by design. */
+	private Object patchAndDisassemble(Program program, Address start, byte[] bytes)
+			throws Exception {
+		// Validate the requested range before any mutation.
+		Address end = addOrFail(start, bytes.length - 1L, bytes);
+		MemoryBlock block = program.getMemory().getBlock(start);
+		Address target = start;
+		String overlayBlock = null;
+		if (block == null || !block.isInitialized()) {
+			// An overlay keeps the caller's address while avoiding changes to the loaded image.
+			String name = uniqueBlockName(program, "mcp_bytes_" + start);
+			MemoryBlock created = program.getMemory().createInitializedBlock(name, start,
+				new ByteArrayInputStream(bytes), bytes.length, TaskMonitor.DUMMY, true);
+			if (created == null) {
+				throw McpException.failed("Could not create overlay block for " + start);
+			}
+			created.setExecute(true);
+			target = created.getStart();
+			overlayBlock = created.getName();
+		}
+		else {
+			// Existing instructions block the memory write, so clear them before patching.
+			program.getListing().clearCodeUnits(start, end, false);
+			program.getMemory().setBytes(start, bytes);
+		}
+		Address targetEnd = addOrFail(target, bytes.length - 1L, bytes);
+		DisassembleCommand command = new DisassembleCommand(target,
+			new AddressSet(target, targetEnd), true);
+		command.applyTo(program, TaskMonitor.DUMMY);
+
+		List<Map<String, Object>> rows = new ArrayList<>();
+		int consumed = 0;
+		InstructionIterator iterator = program.getListing().getInstructions(
+			new AddressSet(target, targetEnd), true);
+		while (iterator.hasNext()) {
+			Instruction instruction = iterator.next();
+			Map<String, Object> row = ToolSupport.instruction(program, instruction);
+			row.put("length", instruction.getLength());
+			rows.add(row);
+			consumed += instruction.getLength();
+		}
+		Map<String, Object> result = new LinkedHashMap<>();
+		result.put("address", target.toString());
+		result.put("patched", true);
+		if (overlayBlock != null) {
+			result.put("overlay_block", overlayBlock);
+		}
+		result.put("count", rows.size());
+		result.put("instructions", rows);
+		result.put("bytes_written", bytes.length);
+		result.put("complete", consumed == bytes.length);
+		if (consumed < bytes.length) {
+			result.put("stop_reason", "undecodable trailing bytes");
+		}
+		return result;
+	}
+
+	private static Map<String, Object> pseudoInstructionInfo(PseudoInstruction instruction) {
+		Map<String, Object> row = new LinkedHashMap<>();
+		row.put("address", instruction.getAddress().toString());
+		row.put("bytes", ToolSupport.hexBytes(instruction));
+		row.put("length", instruction.getLength());
+		row.put("instruction", instruction.toString());
+		return row;
+	}
+
+	private static Address addOrFail(Address start, long offset, byte[] bytes) {
+		try {
+			return start.addNoWrap(offset);
+		}
+		catch (AddressOverflowException e) {
+			throw McpException.invalidParameter(
+				"Bytes of length " + bytes.length + " extend beyond the address space at " + start);
+		}
+	}
+
+	private static String uniqueBlockName(Program program, String base) {
+		String name = base;
+		int suffix = 1;
+		while (program.getMemory().getBlock(name) != null) {
+			name = base + "_" + suffix++;
+		}
+		return name;
 	}
 
 	public Object forceDecompile(Program program, String address) {
@@ -884,15 +1134,22 @@ public class CoreToolService {
 			String name = string(object, "name", "old_name", "variable_name");
 			String newName = string(object, "new_name", "newName");
 			String type = string(object, "type", "new_type", "data_type");
+			if (type != null && !type.isEmpty()) {
+				// Resolve before mutating so an invalid type cannot leave a partial rename.
+				GhidraAnalysisService.resolveDataType(program, type);
+			}
 			Map<String, Object> row = new LinkedHashMap<>();
 			row.put("name", name);
+			String effectiveName = name;
 			if (newName != null && !newName.isEmpty()) {
-				base.renameVariable(program, target.getName(), null, name, newName, TaskMonitor.DUMMY);
+				base.renameVariable(program, null, target.getEntryPoint().toString(), name, newName,
+					TaskMonitor.DUMMY);
 				row.put("new_name", newName);
+				effectiveName = newName;
 			}
 			if (type != null && !type.isEmpty()) {
-				base.setLocalVariableType(program, target.getEntryPoint().toString(), name, type,
-					TaskMonitor.DUMMY);
+				base.setLocalVariableType(program, target.getEntryPoint().toString(), effectiveName,
+					type, TaskMonitor.DUMMY);
 				row.put("type", type);
 			}
 			results.add(row);
@@ -1052,8 +1309,7 @@ public class CoreToolService {
 		ToolSupport.require(className, "class_name");
 		List<Map<String, Object>> rows = new ArrayList<>();
 		SymbolTable symbols = program.getSymbolTable();
-		Namespace global = program.getGlobalNamespace();
-		Namespace namespace = symbols.getNamespace(className, global);
+		Namespace namespace = resolveNamespace(symbols, program.getGlobalNamespace(), className);
 		if (namespace == null) {
 			throw McpException.notFound("Class not found: " + className);
 		}
@@ -1063,6 +1319,29 @@ public class CoreToolService {
 			}
 		}
 		return Map.of("class", className, "members", rows, "count", rows.size());
+	}
+
+	private static Namespace resolveNamespace(SymbolTable symbols, Namespace global, String path) {
+		String trimmed = path.trim();
+		Namespace namespace = symbols.getNamespace(trimmed, global);
+		if (namespace != null) {
+			return namespace;
+		}
+		if (!trimmed.contains("::")) {
+			return null;
+		}
+		Namespace current = global;
+		for (String part : trimmed.split("::")) {
+			if (part.isEmpty()) {
+				continue;
+			}
+			Namespace next = symbols.getNamespace(part, current);
+			if (next == null) {
+				return null;
+			}
+			current = next;
+		}
+		return current.equals(global) ? null : current;
 	}
 
 	public Object addFunctionTag(Program program, String function, String tags) {

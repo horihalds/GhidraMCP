@@ -313,6 +313,14 @@ public final class ToolSupport {
 		return address != null ? address.getAddressSpace().getName() : null;
 	}
 
+	/** Address in the explicit {@code SpaceName::offset} form accepted by address parsers. */
+	public static String qualifiedAddress(Address address) {
+		if (address == null) {
+			return null;
+		}
+		return address.getAddressSpace().getName() + "::" + address.toString(false);
+	}
+
 	public static Map<String, Object> addressInfo(Address address) {
 		Map<String, Object> map = new LinkedHashMap<>();
 		map.put("address", str(address));

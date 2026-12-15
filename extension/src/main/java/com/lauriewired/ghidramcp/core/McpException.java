@@ -60,6 +60,10 @@ public class McpException extends RuntimeException {
 		return new McpException("NAME_CONFLICT", 409, message);
 	}
 
+	public static McpException typeInUse(String message) {
+		return new McpException("TYPE_IN_USE", 409, message);
+	}
+
 	public static McpException unsupported(String message) {
 		return new McpException("UNSUPPORTED", 501, message);
 	}

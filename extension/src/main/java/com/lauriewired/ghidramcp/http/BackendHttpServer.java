@@ -135,7 +135,8 @@ public final class BackendHttpServer {
 		get("/disassemble_function", (q, p) -> core.disassembleFunction(p,
 			q.optional("function", q.optional("address")), q.offset(), q.limit(500)));
 		post("/disassemble_bytes", (q, p) -> core.disassembleBytes(p, q.required("address"),
-			q.required("bytes"), q.intParam("count", 0)));
+			q.required("bytes"), q.intParam("count", 0),
+			q.boolParam("patch", q.boolParam("write", false))));
 		get("/force_decompile", (q, p) -> core.forceDecompile(p,
 			q.optional("function", q.optional("address"))));
 		post("/rename_function", (q, p) -> core.renameFunction(p,
@@ -325,6 +326,7 @@ public final class BackendHttpServer {
 		post("/set_memory_block", (q, p) -> programs.setMemoryBlock(p, q.required("name"),
 			q.optional("new_name"), q.boolParam("read", true), q.boolParam("write", true),
 			q.boolParam("execute", false), q.optional("comment")));
+		post("/delete_memory_block", (q, p) -> programs.deleteMemoryBlock(p, q.required("name")));
 		post("/set_image_base", (q, p) -> programs.setImageBase(p, q.required("address")));
 	}
 

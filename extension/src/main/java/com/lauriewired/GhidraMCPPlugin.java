@@ -3,6 +3,7 @@ package com.lauriewired;
 import java.io.IOException;
 
 import com.lauriewired.ghidramcp.gui.GuiProgramProvider;
+import com.lauriewired.ghidramcp.gui.QuietAnalysis;
 import com.lauriewired.ghidramcp.http.BackendHttpServer;
 
 import ghidra.app.plugin.PluginCategoryNames;
@@ -23,7 +24,7 @@ import ghidra.util.Msg;
 )
 public class GhidraMCPPlugin extends Plugin {
 
-	private static final String OPTION_CATEGORY_NAME = "GhidraMCP HTTP Server";
+	private static final String OPTION_CATEGORY_NAME = QuietAnalysis.OPTION_CATEGORY;
 	private static final String PORT_OPTION_NAME = "Server Port";
 	private static final int DEFAULT_PORT = 8080;
 
@@ -31,9 +32,13 @@ public class GhidraMCPPlugin extends Plugin {
 
 	public GhidraMCPPlugin(PluginTool tool) {
 		super(tool);
-		tool.getOptions(OPTION_CATEGORY_NAME).registerOption(PORT_OPTION_NAME, DEFAULT_PORT, null,
+		Options options = tool.getOptions(OPTION_CATEGORY_NAME);
+		options.registerOption(PORT_OPTION_NAME, DEFAULT_PORT, null,
 			"The loopback port the GhidraMCP backend listens on. Requires Ghidra restart or " +
 				"plugin reload to take effect after changing.");
+		options.registerOption(QuietAnalysis.OPTION_NAME, true, null,
+			"Suppress Ghidra's modal Auto Analysis Summary dialog after MCP-triggered edits. " +
+				"Analysis messages are still written to the Ghidra log.");
 	}
 
 	@Override

@@ -27,9 +27,11 @@ import ghidra.program.util.ProgramLocation;
 public class GuiProgramProvider implements ProgramProvider {
 
 	private final PluginTool tool;
+	private final QuietAnalysis quietAnalysis;
 
 	public GuiProgramProvider(PluginTool tool) {
 		this.tool = tool;
+		this.quietAnalysis = new QuietAnalysis(tool);
 	}
 
 	@Override
@@ -93,6 +95,7 @@ public class GuiProgramProvider implements ProgramProvider {
 	@Override
 	public <T> T runWrite(Supplier<T> action) {
 		if (SwingUtilities.isEventDispatchThread()) {
+			quietAnalysis.prepare(getProgram());
 			return action.get();
 		}
 		AtomicReference<T> result = new AtomicReference<>();
@@ -100,6 +103,7 @@ public class GuiProgramProvider implements ProgramProvider {
 		try {
 			SwingUtilities.invokeAndWait(() -> {
 				try {
+					quietAnalysis.prepare(getProgram());
 					result.set(action.get());
 				}
 				catch (RuntimeException e) {

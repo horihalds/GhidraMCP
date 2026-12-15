@@ -19,10 +19,11 @@ def call(mcp, tool, **args):
     return json.loads(result[0].text)
 
 
-def test_exactly_one_hundred_tools_with_gui_context():
+def test_expected_tool_count_with_gui_context():
     names = tool_names(create_server(GhidraBackend(), capabilities={"gui_context"}))
-    assert len(names) == 100
+    assert len(names) == 101
     assert set(GUI_ONLY_TOOLS) <= names
+    assert "delete_memory_block" in names
 
 
 @pytest.mark.parametrize("capabilities", [None, {"gui_context"}])
@@ -35,7 +36,7 @@ def test_gui_tool_hidden_without_gui_context():
     names = tool_names(create_server(GhidraBackend(), capabilities=set()))
     assert not set(GUI_ONLY_TOOLS) & names
     assert {"get_metadata", "get_functions", "find_functions", "read_memory"} <= names
-    assert len(names) == 99
+    assert len(names) == 100
 
 
 def test_reference_tool_names_are_present():
@@ -58,6 +59,16 @@ def test_reference_tool_names_are_present():
     assert expected <= names
     assert "list_functions" not in names
     assert "decompile_function" not in names
+
+
+def test_delete_memory_block_forwards_name(fake_backend):
+    payload = {"name": "blk", "deleted": True}
+    fake_backend.ok("/delete_memory_block", payload)
+    mcp = create_server(GhidraBackend(fake_backend.url))
+    assert call(mcp, "delete_memory_block", name="blk") == payload
+    method, path, params = fake_backend.requests[-1]
+    assert (method, path) == ("POST", "/delete_memory_block")
+    assert params["name"] == "blk"
 
 
 def test_backend_error_becomes_tool_error(fake_backend):
