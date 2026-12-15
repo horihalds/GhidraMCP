@@ -21,11 +21,11 @@ MCP Server + Ghidra Plugin
 ## Prerequisites
 
 - Install [Ghidra](https://ghidra-sre.org) 12.2
-- Install [uv](https://docs.astral.sh/uv/) (or Python 3.10+ with `pip install git+https://github.com/LaurieWired/GhidraMCP`, then use `ghidra-mcp` as the command below)
+- Install [uv](https://docs.astral.sh/uv/) (or Python 3.10+ with `pip install git+https://github.com/horihalds/GhidraMCP`, then use `ghidra-mcp` as the command below)
 
 ## Ghidra Plugin
 
-First, download the latest [release](https://github.com/LaurieWired/GhidraMCP/releases) from this repository. This contains the Ghidra plugin. Then, import the plugin into Ghidra:
+First, download the latest [release](https://github.com/horihalds/GhidraMCP/releases) from this repository. This contains the Ghidra plugin. Then, import the plugin into Ghidra:
 
 1. Run Ghidra
 2. Select `File` -> `Install Extensions`
@@ -51,7 +51,7 @@ Add the server to your `opencode.jsonc` (project or global config):
         "command": [
           "uvx",
           "--from",
-          "git+https://github.com/LaurieWired/GhidraMCP",
+          "git+https://github.com/horihalds/GhidraMCP",
           "ghidra-mcp",
           "--ghidra-server",
           "http://127.0.0.1:8080/"
@@ -65,7 +65,7 @@ Add the server to your `opencode.jsonc` (project or global config):
 Alternatively, add it with the CLI:
 
 ```sh
-opencode mcp add ghidra --global -- uvx --from git+https://github.com/LaurieWired/GhidraMCP ghidra-mcp --ghidra-server http://127.0.0.1:8080/
+opencode mcp add ghidra --global -- uvx --from git+https://github.com/horihalds/GhidraMCP ghidra-mcp --ghidra-server http://127.0.0.1:8080/
 ```
 
 The `--ghidra-server` URL should point to the target Ghidra instance. If not set, it defaults to `http://127.0.0.1:8080/`.
