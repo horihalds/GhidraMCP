@@ -57,6 +57,9 @@ class GhidraBackend:
         try:
             if method == "GET":
                 response = self.session.get(url, params=params, timeout=self.timeout)
+            elif any(isinstance(value, (list, dict)) for value in params.values()):
+                # Complex tool arguments (structure fields, variable batches, ...) travel as JSON.
+                response = self.session.post(url, json=params, timeout=self.timeout)
             else:
                 response = self.session.post(url, data=params, timeout=self.timeout)
         except requests.ConnectionError as e:

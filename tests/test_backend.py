@@ -4,23 +4,23 @@ from ghidra_mcp.backend import BackendError, GhidraBackend
 
 
 def test_success_returns_data(fake_backend):
-    fake_backend.ok("/program_info", {"name": "a.out"})
-    assert GhidraBackend(fake_backend.url).get("program_info") == {"name": "a.out"}
+    fake_backend.ok("/get_metadata", {"name": "a.out"})
+    assert GhidraBackend(fake_backend.url).get("get_metadata") == {"name": "a.out"}
 
 
 def test_error_envelope_raises_with_code(fake_backend):
-    fake_backend.fail("/function", 404, "FUNCTION_NOT_FOUND", "No function at 0x10")
+    fake_backend.fail("/get_functions", 404, "FUNCTION_NOT_FOUND", "No function at 0x10")
     with pytest.raises(BackendError) as info:
-        GhidraBackend(fake_backend.url).get("function", address="0x10")
+        GhidraBackend(fake_backend.url).get("get_functions", function="0x10")
     assert info.value.code == "FUNCTION_NOT_FOUND"
     assert info.value.status == 404
     assert "0x10" in str(info.value)
 
 
 def test_plain_text_response_is_reported_as_old_plugin(fake_backend):
-    fake_backend.routes["/functions"] = (200, "main at 00401000")
+    fake_backend.routes["/find_functions"] = (200, "main at 00401000")
     with pytest.raises(BackendError) as info:
-        GhidraBackend(fake_backend.url).get("functions")
+        GhidraBackend(fake_backend.url).get("find_functions")
     assert info.value.code == "BAD_RESPONSE"
 
 
@@ -31,12 +31,12 @@ def test_unreachable_backend():
 
 
 def test_none_params_are_dropped_and_post_is_form_encoded(fake_backend):
-    fake_backend.ok("/rename_variable", {})
+    fake_backend.ok("/rename_variables", {})
     GhidraBackend(fake_backend.url).post(
-        "rename_variable", function_address="0x1", function_name=None, old_name="a", new_name="b"
+        "rename_variables", function_address="0x1", function=None, old_name="a", new_name="b"
     )
     method, path, params = fake_backend.requests[-1]
-    assert (method, path) == ("POST", "/rename_variable")
+    assert (method, path) == ("POST", "/rename_variables")
     assert params == {"function_address": "0x1", "old_name": "a", "new_name": "b"}
 
 

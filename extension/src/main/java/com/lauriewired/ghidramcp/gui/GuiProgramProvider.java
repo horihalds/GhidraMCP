@@ -1,6 +1,8 @@
 package com.lauriewired.ghidramcp.gui;
 
 import java.lang.reflect.InvocationTargetException;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -57,6 +59,30 @@ public class GuiProgramProvider implements ProgramProvider {
 			throw McpException.notFound("No current location in the listing");
 		}
 		return location.getAddress();
+	}
+
+	@Override
+	public List<Program> getOpenPrograms() {
+		ProgramManager manager = tool.getService(ProgramManager.class);
+		return manager != null ? Arrays.asList(manager.getAllOpenPrograms()) : List.of();
+	}
+
+	@Override
+	public void setCurrentProgram(Program program) {
+		ProgramManager manager = tool.getService(ProgramManager.class);
+		if (manager == null) {
+			throw McpException.unsupported("Program manager service not available");
+		}
+		manager.setCurrentProgram(program);
+	}
+
+	@Override
+	public void closeProgram(Program program) {
+		ProgramManager manager = tool.getService(ProgramManager.class);
+		if (manager == null) {
+			throw McpException.unsupported("Program manager service not available");
+		}
+		manager.closeProgram(program, false);
 	}
 
 	@Override

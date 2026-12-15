@@ -17,9 +17,15 @@ https://github.com/user-attachments/assets/36080514-f227-44bd-af84-78e29ee1d7f9
 # Features
 MCP Server + Ghidra Plugin
 
-- Decompile and analyze binaries in Ghidra
-- Automatically rename methods and data
-- List methods, classes, imports, and exports
+- **100 MCP tools** covering program metadata, listings, decompilation, call graphs,
+  function/variable editing, comments, symbols, data types, analysis, malware triage,
+  documentation, bookmarks, memory blocks, and program management
+- Decompile functions and bulk-analyze callers/callees/xrefs with `get_functions`
+- Automatically rename functions, variables, data, and labels
+- Create and edit structs, enums, unions, and applied data types
+- Find code gaps, dead code, similar functions, crypto constants, anti-analysis
+  techniques, and IOCs
+- List methods, imports, exports, segments, globals, strings, and other program inventory
 
 # Installation
 

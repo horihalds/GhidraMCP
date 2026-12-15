@@ -12,18 +12,19 @@ import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import com.lauriewired.ghidramcp.core.AnalysisToolService;
+import com.lauriewired.ghidramcp.core.CoreToolService;
+import com.lauriewired.ghidramcp.core.DataTypeToolService;
 import com.lauriewired.ghidramcp.core.GhidraAnalysisService;
 import com.lauriewired.ghidramcp.core.McpException;
 import com.lauriewired.ghidramcp.core.ProgramProvider;
+import com.lauriewired.ghidramcp.core.ProgramToolService;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import ghidra.framework.Application;
-import ghidra.program.model.address.Address;
-import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Program;
 import ghidra.util.Msg;
-import ghidra.util.task.TaskMonitor;
 
 /**
  * Loopback-only HTTP backend used by the ghidra-mcp Python server. Requests are handled one at a
@@ -45,6 +46,10 @@ public final class BackendHttpServer {
 
 	private final ProgramProvider provider;
 	private final GhidraAnalysisService service;
+	private final CoreToolService core;
+	private final DataTypeToolService dataTypes;
+	private final AnalysisToolService analysis;
+	private final ProgramToolService programs;
 	private final Map<String, Route> routes = new LinkedHashMap<>();
 	private HttpServer server;
 	private ExecutorService executor;
@@ -52,6 +57,10 @@ public final class BackendHttpServer {
 	public BackendHttpServer(ProgramProvider provider) {
 		this.provider = provider;
 		this.service = new GhidraAnalysisService(provider::runWrite);
+		this.core = new CoreToolService(provider);
+		this.dataTypes = new DataTypeToolService(provider);
+		this.analysis = new AnalysisToolService(provider);
+		this.programs = new ProgramToolService(provider);
 		registerRoutes();
 	}
 
@@ -86,41 +95,247 @@ public final class BackendHttpServer {
 	}
 
 	private void registerRoutes() {
-		TaskMonitor monitor = TaskMonitor.DUMMY;
-
 		routes.put("/health", new Route("GET", false, (q, p) -> health(p)));
-		get("/program_info", (q, p) -> service.getProgramInfo(p));
 
-		get("/functions", (q, p) -> service.listFunctions(p, q.optional("filter"), q.offset(), q.limit(100)));
-		get("/classes", (q, p) -> service.listClasses(p, q.offset(), q.limit(100)));
-		get("/namespaces", (q, p) -> service.listNamespaces(p, q.offset(), q.limit(100)));
-		get("/segments", (q, p) -> service.listSegments(p, q.offset(), q.limit(100)));
-		get("/imports", (q, p) -> service.listImports(p, q.offset(), q.limit(100)));
-		get("/exports", (q, p) -> service.listExports(p, q.offset(), q.limit(100)));
-		get("/data", (q, p) -> service.listDefinedData(p, q.offset(), q.limit(100)));
-		get("/strings", (q, p) -> service.listStrings(p, q.optional("filter"), q.offset(), q.limit(200)));
+		// ---- program / metadata ---------------------------------------------------------
+		get("/get_metadata", (q, p) -> core.getMetadata(p));
+		get("/get_address_spaces", (q, p) -> core.getAddressSpaces(p));
+		get("/get_language_metadata", (q, p) -> core.getLanguageMetadata(p));
+		get("/read_memory", (q, p) -> core.readMemory(p, q.required("address"), q.intParam("length", 64)));
+		get("/get_ui_cursor", (q, p) -> core.getUiCursor(p));
+		get("/convert_number", (q, p) -> core.convertNumber(q.required("value"), q.optional("format")));
 
-		get("/function", (q, p) -> service.getFunction(p, q.required("address")));
-		get("/current_address", (q, p) -> Map.of("address", currentAddress().toString()));
-		get("/current_function", (q, p) -> service.getFunctionContaining(p, currentAddress()));
-		get("/decompile", (q, p) -> service.decompileByName(p, q.required("name"), monitor));
-		get("/decompile_function", (q, p) -> service.decompileByAddress(p, q.required("address"), monitor));
-		get("/disassemble_function", (q, p) -> service.disassemble(p, q.required("address"), q.offset(), q.limit(500)));
+		// ---- listing --------------------------------------------------------------------
+		get("/find_functions", (q, p) -> core.findFunctions(p,
+			q.optional("name_pattern", q.optional("pattern")), q.boolParam("regex", false),
+			q.optionalInt("min_xrefs"), q.optionalInt("max_xrefs"),
+			q.optional("calling_convention"), q.optionalBool("has_custom_name"),
+			q.optionalBool("is_thunk"), q.optionalBool("is_external"), q.optional("tag"),
+			q.optional("sort_by", "address"), q.offset(), q.limit(100)));
+		get("/get_function_count", (q, p) -> core.getFunctionCount(p));
+		get("/list_program_items", (q, p) -> core.listProgramItems(p, q.required("kind"),
+			q.offset(), q.limit(100)));
+		get("/list_strings", (q, p) -> core.listStrings(p, q.optional("filter"),
+			q.intParam("min_length", 1), q.offset(), q.limit(200)));
+		get("/search_strings", (q, p) -> core.searchStrings(p, q.required("pattern"),
+			q.boolParam("regex", false), q.offset(), q.limit(200)));
+		get("/list_globals", (q, p) -> core.listGlobals(p, q.optional("filter"),
+			q.optional("type_filter"), q.intParam("min_xrefs", 0), q.offset(), q.limit(100)));
+		get("/list_data_items_by_xrefs", (q, p) -> core.listDataItemsByXrefs(p,
+			q.intParam("min_xrefs", 0), q.offset(), q.limit(100)));
+		get("/get_entry_points", (q, p) -> core.getEntryPoints(p));
+		get("/list_calling_conventions", (q, p) -> core.listCallingConventions(p));
+		get("/get_external_location", (q, p) -> core.getExternalLocation(p,
+			q.optional("address"), q.optional("name", q.optional("label")), q.optional("library")));
 
-		get("/xrefs_to", (q, p) -> service.getXrefsTo(p, q.required("address"), q.offset(), q.limit(100)));
-		get("/xrefs_from", (q, p) -> service.getXrefsFrom(p, q.required("address"), q.offset(), q.limit(100)));
-		get("/function_xrefs", (q, p) -> service.getFunctionXrefs(p, q.optional("name"), q.optional("address"), q.offset(), q.limit(100)));
-		get("/function_calls", (q, p) -> service.getFunctionCalls(p, q.required("address"), q.optional("direction"), q.offset(), q.limit(100)));
-		get("/read_memory", (q, p) -> service.readMemory(p, q.required("address"), q.intParam("length", 64)));
+		// ---- functions ------------------------------------------------------------------
+		get("/get_functions", (q, p) -> core.getFunctions(p,
+			q.optional("function", q.optional("address", q.optional("name"))),
+			q.optional("functions"), q.optional("fields"), q.boolParam("include_call_context", true)));
+		get("/disassemble_function", (q, p) -> core.disassembleFunction(p,
+			q.optional("function", q.optional("address")), q.offset(), q.limit(500)));
+		post("/disassemble_bytes", (q, p) -> core.disassembleBytes(p, q.required("address"),
+			q.required("bytes"), q.intParam("count", 0)));
+		get("/force_decompile", (q, p) -> core.forceDecompile(p,
+			q.optional("function", q.optional("address"))));
+		post("/rename_function", (q, p) -> core.renameFunction(p,
+			first(q, "function", "address", "name"), q.required("new_name")));
+		post("/rename_variables", (q, p) -> core.renameVariables(p,
+			first(q, "function", "function_address", "address", "name"),
+			q.optional("variables"), q.optional("old_name"), q.optional("new_name")));
+		post("/set_function_prototype", (q, p) -> core.setFunctionPrototype(p,
+			first(q, "function", "function_address", "address", "name"), q.required("prototype")));
+		post("/set_variable_type", (q, p) -> core.setVariableType(p,
+			first(q, "function", "function_address", "address", "name"),
+			first(q, "variable_name", "name"), q.required("new_type")));
+		post("/set_variables", (q, p) -> core.setVariables(p,
+			first(q, "function", "function_address", "address", "name"), q.required("variables")));
+		post("/set_variable_storage", (q, p) -> core.setVariableStorage(p,
+			first(q, "function", "function_address", "address", "name"),
+			q.required("variable_name"), q.required("storage")));
+		post("/create_function", (q, p) -> core.createFunction(p, q.required("address"),
+			q.optional("name"), q.optional("body_end")));
+		post("/delete_function", (q, p) -> core.deleteFunction(p,
+			first(q, "function", "function_address", "address", "name")));
+		post("/set_function_no_return", (q, p) -> core.setFunctionNoReturn(p,
+			first(q, "function", "function_address", "address", "name"),
+			q.boolParam("no_return", true)));
+		post("/set_function_calling_convention", (q, p) -> core.setFunctionCallingConvention(p,
+			first(q, "function", "function_address", "address", "name"),
+			q.required("calling_convention")));
+		post("/set_function_this_type", (q, p) -> core.setFunctionThisType(p,
+			first(q, "function", "function_address", "address", "name"),
+			q.required("this_type")));
+		post("/batch_rename_function_components", (q, p) -> core.batchRenameFunctionComponents(p,
+			first(q, "function", "function_address", "address", "name"), q.optional("new_name"),
+			q.optional("prototype"), q.optional("variables")));
+		get("/list_class_members", (q, p) -> core.listClassMembers(p,
+			first(q, "class_name", "name", "class")));
+		post("/add_function_tag", (q, p) -> core.addFunctionTag(p,
+			first(q, "function", "function_address", "address", "name"), q.required("tags")));
+		post("/remove_function_tag", (q, p) -> core.removeFunctionTag(p,
+			first(q, "function", "function_address", "address", "name"), q.required("tags")));
+		get("/list_function_tags", (q, p) -> core.listFunctionTags(p));
 
-		post("/rename_function", (q, p) -> service.renameFunctionByName(p, q.required("old_name"), q.required("new_name")));
-		post("/rename_function_by_address", (q, p) -> service.renameFunctionByAddress(p, q.required("function_address"), q.required("new_name")));
-		post("/rename_data", (q, p) -> service.renameData(p, q.required("address"), q.required("new_name")));
-		post("/rename_variable", (q, p) -> service.renameVariable(p, q.optional("function_name"), q.optional("function_address"), q.required("old_name"), q.required("new_name"), monitor));
-		post("/set_decompiler_comment", (q, p) -> service.setComment(p, q.required("address"), q.present("comment"), CommentType.PRE));
-		post("/set_disassembly_comment", (q, p) -> service.setComment(p, q.required("address"), q.present("comment"), CommentType.EOL));
-		post("/set_function_prototype", (q, p) -> service.setFunctionPrototype(p, q.required("function_address"), q.required("prototype"), provider.getDataTypeService(), monitor));
-		post("/set_local_variable_type", (q, p) -> service.setLocalVariableType(p, q.required("function_address"), q.required("variable_name"), q.required("new_type"), monitor));
+		// ---- xrefs / call graph ---------------------------------------------------------
+		get("/get_xrefs_to", (q, p) -> core.getXrefsTo(p, q.optional("address"),
+			q.optional("addresses"), q.offset(), q.limit(100)));
+		get("/get_xrefs_from", (q, p) -> core.getXrefsFrom(p, q.required("address"),
+			q.offset(), q.limit(100)));
+		post("/add_memory_reference", (q, p) -> core.addMemoryReference(p,
+			first(q, "from_address", "from"), first(q, "to_address", "to"),
+			q.optional("ref_type", "DATA"), q.optional("source_type", "USER_DEFINED"),
+			q.intParam("operand_index", -1)));
+		post("/remove_reference", (q, p) -> core.removeReference(p,
+			first(q, "from_address", "from"), q.optional("to_address", q.optional("to")),
+			q.optional("ref_type")));
+		get("/get_function_call_graph", (q, p) -> core.getFunctionCallGraph(p,
+			first(q, "function", "address", "name"), q.optional("direction", "both"),
+			q.intParam("depth", 2), q.intParam("limit", 200)));
+		get("/get_full_call_graph", (q, p) -> core.getFullCallGraph(p, q.offset(),
+			q.limit(500)));
+		get("/analyze_call_graph", (q, p) -> core.analyzeCallGraph(p,
+			first(q, "from", "source", "from_function"), first(q, "to", "target", "to_function"),
+			q.intParam("max_depth", 8)));
+
+		// ---- comments -------------------------------------------------------------------
+		get("/get_comment", (q, p) -> core.getComment(p, q.optional("address"),
+			q.optional("addresses")));
+		post("/set_comment", (q, p) -> core.setComment(p, q.optional("address"),
+			q.optional("comment"), q.optional("type"), q.optional("struct_name")));
+		post("/batch_set_comments", (q, p) -> core.batchSetComments(p,
+			q.required("comments")));
+		post("/clear_function_comments", (q, p) -> core.clearFunctionComments(p,
+			first(q, "function", "function_address", "address", "name")));
+
+		// ---- symbols --------------------------------------------------------------------
+		post("/rename_symbol", (q, p) -> core.renameSymbol(p, q.optional("address"),
+			q.optional("name", q.optional("old_name")), q.required("new_name")));
+		post("/create_label", (q, p) -> core.createLabel(p, q.optional("address"),
+			q.optional("name"), q.optional("labels"), q.boolParam("primary", false)));
+		post("/delete_label", (q, p) -> core.deleteLabel(p, q.optional("address"),
+			q.optional("name"), q.optional("labels")));
+		get("/can_rename_at_address", (q, p) -> core.canRenameAtAddress(p,
+			q.required("address")));
+
+		// ---- data types -----------------------------------------------------------------
+		get("/find_data_types", (q, p) -> dataTypes.findDataTypes(p,
+			q.optional("pattern", q.optional("name")), q.optional("category"),
+			q.offset(), q.limit(100)));
+		get("/get_type_size", (q, p) -> dataTypes.getTypeSize(p,
+			first(q, "type_name", "name", "struct_name")));
+		get("/get_struct_layout", (q, p) -> dataTypes.getStructLayout(p,
+			first(q, "struct_name", "type_name", "name")));
+		get("/get_enum_values", (q, p) -> dataTypes.getEnumValues(p,
+			first(q, "enum_name", "type_name", "name")));
+		get("/get_valid_data_types", (q, p) -> dataTypes.getValidDataTypes(p));
+		post("/create_struct", (q, p) -> dataTypes.createStruct(p, q.required("name"),
+			q.required("fields"), q.boolParam("replace_placeholder", false),
+			q.optional("category_path")));
+		post("/create_enum", (q, p) -> dataTypes.createEnum(p, q.required("name"),
+			q.required("values"), q.intParam("size", 4), q.optional("category_path")));
+		post("/add_struct_field", (q, p) -> dataTypes.addStructField(p,
+			first(q, "struct_name", "name"), q.required("field_name"),
+			q.required("field_type"), q.intParam("offset", -1), q.optional("comment")));
+		post("/remove_struct_field", (q, p) -> dataTypes.removeStructField(p,
+			first(q, "struct_name", "name"), q.optional("field_name"),
+			q.intParam("offset", -1)));
+		post("/modify_struct_field", (q, p) -> dataTypes.modifyStructField(p,
+			first(q, "struct_name", "name"), q.required("field_name"),
+			q.optional("new_name"), q.optional("new_type"), q.intParam("new_offset", -1),
+			q.optional("comment")));
+		post("/resize_struct", (q, p) -> dataTypes.resizeStruct(p,
+			first(q, "struct_name", "name"), q.intParam("new_size", 0)));
+		post("/recreate_struct", (q, p) -> dataTypes.recreateStruct(p, q.required("name"),
+			q.required("fields"), q.optional("category_path")));
+		post("/apply_data_type", (q, p) -> dataTypes.applyDataType(p, q.required("address"),
+			first(q, "type_name", "data_type", "type"), q.boolParam("clear_existing", true)));
+		post("/delete_data_type", (q, p) -> dataTypes.deleteDataType(p,
+			first(q, "type_name", "name"), q.boolParam("force", false)));
+		post("/rename_data_type", (q, p) -> dataTypes.renameDataType(p,
+			first(q, "type_name", "old_name", "name"), q.required("new_name")));
+		post("/clone_data_type", (q, p) -> dataTypes.cloneDataType(p,
+			first(q, "type_name", "name"), q.required("new_name"), q.optional("category_path")));
+
+		// ---- analysis -------------------------------------------------------------------
+		get("/analyze_function_completeness", (q, p) -> analysis.analyzeFunctionCompleteness(p,
+			first(q, "function", "address", "name"), q.optional("addresses")));
+		get("/analyze_function_complete", (q, p) -> analysis.analyzeFunctionComplete(p,
+			first(q, "function", "address", "name")));
+		get("/analyze_for_documentation", (q, p) -> analysis.analyzeForDocumentation(p,
+			first(q, "function", "address", "name")));
+		get("/find_next_undefined_function", (q, p) -> analysis.findNextUndefinedFunction(p,
+			q.optional("after")));
+		get("/analyze_control_flow", (q, p) -> analysis.analyzeControlFlow(p,
+			first(q, "function", "address", "name")));
+		get("/find_dead_code", (q, p) -> analysis.findDeadCode(p,
+			q.optional("function"), q.offset(), q.limit(200)));
+		get("/find_similar_functions", (q, p) -> analysis.findSimilarFunctions(p,
+			q.optional("function", q.optional("address")), q.optional("functions"),
+			q.offset(), q.limit(100)));
+		get("/detect_array_bounds", (q, p) -> analysis.detectArrayBounds(p,
+			q.required("address"), q.intParam("max_count", 1024)));
+		get("/find_code_gaps", (q, p) -> analysis.findCodeGaps(p, q.offset(), q.limit(200)));
+		get("/analyze_data_region", (q, p) -> analysis.analyzeDataRegion(p,
+			q.required("address"), q.intParam("length", 256)));
+		get("/inspect_memory_content", (q, p) -> analysis.inspectMemoryContent(p,
+			q.required("address"), q.intParam("length", 256)));
+		get("/search_byte_patterns", (q, p) -> analysis.searchBytePatterns(p,
+			first(q, "pattern", "bytes"), q.optional("address"), q.intParam("max_results", 100)));
+		get("/search_instructions", (q, p) -> analysis.searchInstructions(p,
+			q.required("pattern"), q.boolParam("regex", false), q.offset(), q.limit(200)));
+		get("/detect_crypto_constants", (q, p) -> analysis.detectCryptoConstants(p,
+			q.offset(), q.limit(100)));
+		get("/find_anti_analysis_techniques", (q, p) -> analysis.findAntiAnalysisTechniques(p,
+			q.offset(), q.limit(100)));
+		get("/analyze_api_call_chains", (q, p) -> analysis.analyzeApiCallChains(p,
+			q.offset(), q.limit(100)));
+		get("/extract_iocs_with_context", (q, p) -> analysis.extractIocs(p,
+			q.offset(), q.limit(100)));
+
+		// ---- documentation --------------------------------------------------------------
+		get("/get_function_documentation", (q, p) -> analysis.getFunctionDocumentation(p,
+			first(q, "function", "address", "name")));
+		get("/get_function_hash", (q, p) -> analysis.getFunctionHash(p,
+			first(q, "function", "address", "name"), q.optional("functions")));
+		get("/diff_functions", (q, p) -> analysis.diffFunctions(p,
+			first(q, "function_a", "a", "function1"), first(q, "function_b", "b", "function2"),
+			q.boolParam("include_code", false)));
+
+		// ---- program management ---------------------------------------------------------
+		post("/save_program", (q, p) -> programs.saveProgram(p, q.optional("comment")));
+		postNoProgram("/save_all_programs", (q, p) -> programs.saveAllPrograms(q.optional("comment")));
+		getNoProgram("/list_open_programs", (q, p) -> programs.listOpenPrograms(p));
+		postNoProgram("/switch_program", (q, p) -> programs.switchProgram(q.optional("name"),
+			q.optional("path")));
+		postNoProgram("/close_program", (q, p) -> programs.closeProgram(p, q.optional("name"),
+			q.optional("path")));
+		post("/reanalyze", (q, p) -> programs.reanalyze(p));
+		get("/analysis_status", (q, p) -> programs.analysisStatus(p));
+		get("/list_bookmarks", (q, p) -> programs.listBookmarks(p, q.optional("type"),
+			q.optional("category"), q.offset(), q.limit(100)));
+		post("/set_bookmark", (q, p) -> programs.setBookmark(p, q.required("address"),
+			q.optional("type", "Note"), q.optional("category"), q.optional("comment")));
+		post("/delete_bookmark", (q, p) -> programs.deleteBookmark(p, q.required("address"),
+			q.optional("type"), q.optional("category")));
+		post("/create_memory_block", (q, p) -> programs.createMemoryBlock(p, q.required("name"),
+			q.required("address"), q.longParam("size", 0), q.boolParam("read", true),
+			q.boolParam("write", true), q.boolParam("execute", false), q.optional("bytes"),
+			q.boolParam("overlay", false)));
+		post("/set_memory_block", (q, p) -> programs.setMemoryBlock(p, q.required("name"),
+			q.optional("new_name"), q.boolParam("read", true), q.boolParam("write", true),
+			q.boolParam("execute", false), q.optional("comment")));
+		post("/set_image_base", (q, p) -> programs.setImageBase(p, q.required("address")));
+	}
+
+	private static String first(Request request, String... names) {
+		for (String name : names) {
+			String value = request.optional(name);
+			if (value != null && !value.isEmpty()) {
+				return value;
+			}
+		}
+		return null;
 	}
 
 	private void get(String path, Handler handler) {
@@ -131,8 +346,12 @@ public final class BackendHttpServer {
 		routes.put(path, new Route("POST", true, handler));
 	}
 
-	private Address currentAddress() {
-		return provider.getCurrentAddress();
+	private void getNoProgram(String path, Handler handler) {
+		routes.put(path, new Route("GET", false, handler));
+	}
+
+	private void postNoProgram(String path, Handler handler) {
+		routes.put(path, new Route("POST", false, handler));
 	}
 
 	private Map<String, Object> health(Program program) {

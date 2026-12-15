@@ -1,5 +1,6 @@
 package com.lauriewired.ghidramcp.core;
 
+import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -26,6 +27,22 @@ public interface ProgramProvider {
 
 	default Address getCurrentAddress() {
 		throw McpException.unsupported("The current GUI location is not available in " + mode() + " mode");
+	}
+
+	/** @return every program currently open in the tool (empty when unsupported) */
+	default List<Program> getOpenPrograms() {
+		Program current = getProgram();
+		return current != null ? List.of(current) : List.of();
+	}
+
+	/** Makes the given open program current. */
+	default void setCurrentProgram(Program program) {
+		throw McpException.unsupported("Program switching is not available in " + mode() + " mode");
+	}
+
+	/** Closes an open program. */
+	default void closeProgram(Program program) {
+		throw McpException.unsupported("Closing programs is not available in " + mode() + " mode");
 	}
 
 	/** @return a data type service for type lookups, or null if none is available */

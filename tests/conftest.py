@@ -21,7 +21,10 @@ class FakeBackend:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length:
                     body = self.rfile.read(length).decode()
-                    params.update({k: v[0] for k, v in parse_qs(body).items()})
+                    if "application/json" in (self.headers.get("Content-Type") or ""):
+                        params.update(json.loads(body))
+                    else:
+                        params.update({k: v[0] for k, v in parse_qs(body).items()})
                 fake.requests.append((method, parsed.path, params))
                 status, payload = fake.routes.get(
                     parsed.path,
