@@ -45,6 +45,13 @@ public interface ProgramProvider {
 		throw McpException.unsupported("Closing programs is not available in " + mode() + " mode");
 	}
 
+	/**
+	 * Changes the program's image base, including any execution-mode-specific relocation fixups.
+	 */
+	default void setImageBase(Program program, Address base) throws Exception {
+		program.setImageBase(base, true);
+	}
+
 	/** @return a data type service for type lookups, or null if none is available */
 	default DataTypeQueryService getDataTypeService() {
 		return null;

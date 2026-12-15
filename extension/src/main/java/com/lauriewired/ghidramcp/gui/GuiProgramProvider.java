@@ -12,6 +12,9 @@ import javax.swing.SwingUtilities;
 import com.lauriewired.ghidramcp.core.McpException;
 import com.lauriewired.ghidramcp.core.ProgramProvider;
 
+import ghidra.app.plugin.core.reloc.RelocationFixupCommand;
+import ghidra.app.plugin.core.reloc.RelocationFixupHandler;
+import ghidra.app.plugin.core.reloc.RelocationFixupPlugin;
 import ghidra.app.services.CodeViewerService;
 import ghidra.app.services.DataTypeManagerService;
 import ghidra.app.services.DataTypeQueryService;
@@ -20,6 +23,8 @@ import ghidra.framework.plugintool.PluginTool;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Program;
 import ghidra.program.util.ProgramLocation;
+import ghidra.util.classfinder.ClassSearcher;
+import ghidra.util.task.TaskMonitor;
 
 /**
  * Targets the program that is active in the Ghidra tool. Writes run on the Swing thread.
@@ -84,7 +89,52 @@ public class GuiProgramProvider implements ProgramProvider {
 		if (manager == null) {
 			throw McpException.unsupported("Program manager service not available");
 		}
-		manager.closeProgram(program, false);
+		// MCP close must not block on a GUI save prompt; callers save explicitly first.
+		manager.closeProgram(program, true);
+	}
+
+	@Override
+	public void setImageBase(Program program, Address base) throws Exception {
+		Address oldBase = program.getImageBase();
+		RelocationFixupPlugin fixupPlugin = findRelocationFixupPlugin();
+		if (fixupPlugin != null) {
+			// Keep the plugin's background command from raising the tool after the write.
+			program.removeListener(fixupPlugin);
+		}
+		try {
+			program.setImageBase(base, true);
+		}
+		finally {
+			if (fixupPlugin != null) {
+				program.addListener(fixupPlugin);
+			}
+		}
+		if (!oldBase.equals(base)) {
+			runRelocationFixups(program, oldBase, base);
+		}
+	}
+
+	private RelocationFixupPlugin findRelocationFixupPlugin() {
+		for (var plugin : tool.getManagedPlugins()) {
+			if (plugin instanceof RelocationFixupPlugin fixupPlugin) {
+				return fixupPlugin;
+			}
+		}
+		return null;
+	}
+
+	private void runRelocationFixups(Program program, Address oldBase, Address newBase)
+			throws Exception {
+		RelocationFixupHandler handler = null;
+		for (RelocationFixupHandler candidate : ClassSearcher
+				.getInstances(RelocationFixupHandler.class)) {
+			if (candidate.handlesProgram(program)) {
+				handler = candidate;
+				break;
+			}
+		}
+		new RelocationFixupCommand(handler, oldBase, newBase).applyTo(program,
+			TaskMonitor.DUMMY);
 	}
 
 	@Override

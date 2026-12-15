@@ -883,8 +883,10 @@ public class CoreToolService {
 		if (!patch) {
 			return disassembleTransient(program, start, bytes);
 		}
+		// Validate the target range before opening a transaction.
+		Address end = addOrFail(start, bytes.length - 1L, bytes);
 		return write(program, "Patch and disassemble bytes",
-			() -> patchAndDisassemble(program, start, bytes));
+			() -> patchAndDisassemble(program, start, end, bytes));
 	}
 
 	/** Decodes the supplied bytes without writing memory or creating code units. */
@@ -961,10 +963,8 @@ public class CoreToolService {
 	}
 
 	/** Writes the supplied bytes and disassembles them in place. Destructive by design. */
-	private Object patchAndDisassemble(Program program, Address start, byte[] bytes)
+	private Object patchAndDisassemble(Program program, Address start, Address end, byte[] bytes)
 			throws Exception {
-		// Validate the requested range before any mutation.
-		Address end = addOrFail(start, bytes.length - 1L, bytes);
 		MemoryBlock block = program.getMemory().getBlock(start);
 		Address target = start;
 		String overlayBlock = null;
@@ -1052,6 +1052,14 @@ public class CoreToolService {
 	public Object renameFunction(Program program, String function, String newName) {
 		Function target = ToolSupport.function(program, function);
 		ToolSupport.require(newName, "new_name");
+		// Refuse a duplicate function name before opening a transaction.
+		if (!newName.equals(target.getName())) {
+			for (Symbol duplicate : program.getSymbolTable().getSymbols(newName,
+				target.getParentNamespace())) {
+				throw McpException.conflict("A symbol named '" + newName + "' already exists in "
+					+ target.getParentNamespace().getName(true));
+			}
+		}
 		return write(program, "Rename function", () -> {
 			String old = target.getName();
 			target.setName(newName, SourceType.USER_DEFINED);
@@ -1162,23 +1170,27 @@ public class CoreToolService {
 		Function target = ToolSupport.function(program, function);
 		ToolSupport.require(variableName, "variable_name");
 		ToolSupport.require(storage, "storage");
+		// Resolve the variable and parse the storage before opening a transaction.
+		Variable resolved = null;
+		for (Variable candidate : target.getAllVariables()) {
+			if (candidate.getName().equals(variableName)) {
+				resolved = candidate;
+				break;
+			}
+		}
+		if (resolved == null) {
+			throw McpException.notFound("Variable '" + variableName + "' not found in "
+				+ target.getName());
+		}
+		int size = resolved.getDataType() != null ? resolved.getDataType().getLength()
+				: resolved.getLength();
+		VariableStorage newStorage = parseStorage(program, storage, size);
+		boolean enableCustom = resolved instanceof Parameter && !target.hasCustomVariableStorage();
+		Variable selected = resolved;
 		return write(program, "Set variable storage", () -> {
-			Variable variable = null;
-			for (Variable candidate : target.getAllVariables()) {
-				if (candidate.getName().equals(variableName)) {
-					variable = candidate;
-					break;
-				}
-			}
-			if (variable == null) {
-				throw McpException.notFound("Variable '" + variableName + "' not found in "
-					+ target.getName());
-			}
-			int size = variable.getDataType() != null ? variable.getDataType().getLength()
-					: variable.getLength();
-			VariableStorage newStorage = parseStorage(program, storage, size);
+			Variable variable = selected;
 			boolean custom = false;
-			if (variable instanceof Parameter && !target.hasCustomVariableStorage()) {
+			if (enableCustom) {
 				target.setCustomVariableStorage(true);
 				custom = true;
 				for (Variable candidate : target.getAllVariables()) {
@@ -1200,28 +1212,41 @@ public class CoreToolService {
 
 	public Object createFunction(Program program, String address, String name, String bodyEnd) {
 		Address entry = ToolSupport.address(program, address);
+		// Validate the entry and optional body end before opening a transaction.
+		Function existing = program.getFunctionManager().getFunctionAt(entry);
+		if (existing != null) {
+			throw McpException.conflict("Function '" + existing.getName()
+				+ "' already exists at " + entry);
+		}
+		Address bodyEndAddress = bodyEnd != null && !bodyEnd.isEmpty()
+				? ToolSupport.address(program, bodyEnd) : null;
+		if (bodyEndAddress != null && bodyEndAddress.compareTo(entry) < 0) {
+			throw McpException.invalidParameter("body_end " + bodyEndAddress
+				+ " precedes the function entry " + entry);
+		}
+		// Compute the body and generated name before opening a transaction.
+		AddressSet body;
+		if (bodyEndAddress != null) {
+			body = new AddressSet(entry, bodyEndAddress);
+		}
+		else {
+			Address end = program.getMemory().getBlock(entry) != null
+					? program.getMemory().getBlock(entry).getEnd() : entry.add(16);
+			Function next = null;
+			for (Function candidate : program.getFunctionManager().getFunctions(true)) {
+				if (candidate.getEntryPoint().compareTo(entry) > 0
+						&& (next == null || candidate.getEntryPoint().compareTo(next.getEntryPoint()) < 0)) {
+					next = candidate;
+				}
+			}
+			if (next != null && next.getEntryPoint().compareTo(end) <= 0) {
+				end = next.getEntryPoint().subtract(1);
+			}
+			body = new AddressSet(entry, end);
+		}
+		String generated = name == null || name.isEmpty()
+				? "FUN_" + entry.toString().replace(':', '_') : name;
 		return write(program, "Create function", () -> {
-			AddressSet body;
-			if (bodyEnd != null && !bodyEnd.isEmpty()) {
-				body = new AddressSet(entry, ToolSupport.address(program, bodyEnd));
-			}
-			else {
-				Address end = program.getMemory().getBlock(entry) != null
-						? program.getMemory().getBlock(entry).getEnd() : entry.add(16);
-				Function next = null;
-				for (Function candidate : program.getFunctionManager().getFunctions(true)) {
-					if (candidate.getEntryPoint().compareTo(entry) > 0
-							&& (next == null || candidate.getEntryPoint().compareTo(next.getEntryPoint()) < 0)) {
-						next = candidate;
-					}
-				}
-				if (next != null && next.getEntryPoint().compareTo(end) <= 0) {
-					end = next.getEntryPoint().subtract(1);
-				}
-				body = new AddressSet(entry, end);
-			}
-			String generated = name == null || name.isEmpty()
-					? "FUN_" + entry.toString().replace(':', '_') : name;
 			Function function = program.getFunctionManager().createFunction(
 				generated, entry, body, SourceType.USER_DEFINED);
 			return ToolSupport.functionInfo(function);
@@ -1250,6 +1275,10 @@ public class CoreToolService {
 	public Object setFunctionCallingConvention(Program program, String function, String convention) {
 		Function target = ToolSupport.function(program, function);
 		ToolSupport.require(convention, "calling_convention");
+		// Refuse an unknown convention before opening a transaction.
+		if (program.getCompilerSpec().getCallingConvention(convention) == null) {
+			throw McpException.invalidParameter("Unknown calling convention: " + convention);
+		}
 		return write(program, "Set calling convention", () -> {
 			target.setCallingConvention(convention);
 			return ToolSupport.map("address", target.getEntryPoint().toString(),
@@ -1261,12 +1290,14 @@ public class CoreToolService {
 		Function target = ToolSupport.function(program, function);
 		ToolSupport.require(thisType, "this_type");
 		String typeName = thisType.endsWith("*") ? thisType.trim() : thisType.trim() + " *";
+		// Resolve and validate the type before opening a transaction.
+		DataType pointerType = GhidraAnalysisService.resolveDataType(program, typeName);
+		if (!(pointerType instanceof Pointer pointer)
+				|| !(pointer.getDataType() instanceof ghidra.program.model.data.Structure)) {
+			throw McpException.invalidParameter("this_type must point to an existing structure: " + thisType);
+		}
+		String className = pointer.getDataType().getName();
 		return write(program, "Set this type", () -> {
-			DataType pointerType = GhidraAnalysisService.resolveDataType(program, typeName);
-			if (!(pointerType instanceof Pointer pointer) || !(pointer.getDataType() instanceof ghidra.program.model.data.Structure)) {
-				throw McpException.invalidParameter("this_type must point to an existing structure: " + thisType);
-			}
-			String className = pointer.getDataType().getName();
 			SymbolTable symbols = program.getSymbolTable();
 			Namespace global = program.getGlobalNamespace();
 			Namespace existing = symbols.getNamespace(className, global);
@@ -1659,12 +1690,12 @@ public class CoreToolService {
 			String structName) {
 		if (structName != null && !structName.isEmpty()) {
 			String value = comment != null ? comment : "";
+			// Resolve the structure before opening a transaction.
+			DataType dataType = ToolSupport.findType(program.getDataTypeManager(), structName);
+			if (!(dataType instanceof ghidra.program.model.data.Composite composite)) {
+				throw McpException.notFound("Structure not found: " + structName);
+			}
 			return write(program, "Set structure description", () -> {
-				DataTypeManager manager = program.getDataTypeManager();
-				DataType dataType = ToolSupport.findType(manager, structName);
-				if (!(dataType instanceof ghidra.program.model.data.Composite composite)) {
-					throw McpException.notFound("Structure not found: " + structName);
-				}
 				composite.setDescription(value);
 				return ToolSupport.map("struct_name", structName, "description", value);
 			});
@@ -1768,18 +1799,29 @@ public class CoreToolService {
 			label.put("name", name != null ? name : "");
 			labels.add(label);
 		}
+		// Parse addresses and names before opening a transaction.
+		List<LabelTarget> targets = new ArrayList<>();
+		for (Map<String, String> label : labels) {
+			Address addr = ToolSupport.address(program, label.get("address"));
+			ToolSupport.require(label.get("name"), "name");
+			for (Symbol candidate : program.getSymbolTable().getSymbols(addr)) {
+				if (candidate.getName().equals(label.get("name"))) {
+					throw McpException.conflict("A symbol named '" + label.get("name")
+						+ "' already exists at " + addr);
+				}
+			}
+			targets.add(new LabelTarget(addr, label.get("name")));
+		}
 		return write(program, "Create labels", () -> {
 			List<Map<String, Object>> results = new ArrayList<>();
-			for (Map<String, String> label : labels) {
-				Address addr = ToolSupport.address(program, label.get("address"));
-				ToolSupport.require(label.get("name"), "name");
-				Symbol symbol = program.getSymbolTable().createLabel(addr, label.get("name"),
-					SourceType.USER_DEFINED);
+			for (LabelTarget label : targets) {
+				Symbol symbol = program.getSymbolTable().createLabel(label.address(),
+					label.name(), SourceType.USER_DEFINED);
 				if (primary) {
 					symbol.setPrimary();
 				}
-				results.add(ToolSupport.map("address", addr.toString(), "name", symbol.getName(),
-					"primary", symbol.isPrimary()));
+				results.add(ToolSupport.map("address", label.address().toString(),
+					"name", symbol.getName(), "primary", symbol.isPrimary()));
 			}
 			return Map.of("labels", results, "count", results.size());
 		});
@@ -1806,14 +1848,20 @@ public class CoreToolService {
 			label.put("name", name != null ? name : "");
 			labels.add(label);
 		}
+		// Parse the addresses before opening a transaction.
+		List<LabelTarget> targets = new ArrayList<>();
+		for (Map<String, String> label : labels) {
+			targets.add(new LabelTarget(ToolSupport.address(program, label.get("address")),
+				label.get("name")));
+		}
 		return write(program, "Delete labels", () -> {
 			List<Map<String, Object>> results = new ArrayList<>();
-			for (Map<String, String> label : labels) {
-				Address addr = ToolSupport.address(program, label.get("address"));
+			for (LabelTarget label : targets) {
+				Address addr = label.address();
 				Symbol symbol = null;
 				for (Symbol candidate : program.getSymbolTable().getSymbols(addr)) {
-					if (label.get("name") == null || label.get("name").isEmpty()
-							|| candidate.getName().equals(label.get("name"))) {
+					if (label.name() == null || label.name().isEmpty()
+							|| candidate.getName().equals(label.name())) {
 						symbol = candidate;
 						break;
 					}
@@ -1826,7 +1874,7 @@ public class CoreToolService {
 				}
 				else {
 					results.add(ToolSupport.map("address", addr.toString(),
-						"name", label.get("name"), "deleted", false));
+						"name", label.name(), "deleted", false));
 				}
 			}
 			return Map.of("labels", results, "count", results.size());
@@ -1903,7 +1951,12 @@ public class CoreToolService {
 		int length = count > 0 ? Math.min(count, cleaned.length() / 2) : cleaned.length() / 2;
 		byte[] bytes = new byte[length];
 		for (int i = 0; i < length; i++) {
-			bytes[i] = (byte) Integer.parseInt(cleaned.substring(i * 2, i * 2 + 2), 16);
+			try {
+				bytes[i] = (byte) Integer.parseInt(cleaned.substring(i * 2, i * 2 + 2), 16);
+			}
+			catch (NumberFormatException e) {
+				throw McpException.invalidParameter("bytes must be hexadecimal digits");
+			}
 		}
 		return bytes;
 	}
@@ -1992,6 +2045,10 @@ public class CoreToolService {
 		catch (InvalidInputException e) {
 			throw McpException.invalidParameter("Invalid variable storage: " + e.getMessage());
 		}
+	}
+
+	/** A label address/name resolved before a transaction opens. */
+	private record LabelTarget(Address address, String name) {
 	}
 
 	private static String string(JsonObject object, String... keys) {

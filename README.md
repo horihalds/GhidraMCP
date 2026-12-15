@@ -87,7 +87,7 @@ target address or name and save afterwards.
 | `create_memory_block` | Adds and initializes memory; fails if the range overlaps an existing block. `overlay=true` creates a new address space instead of changing the loaded image. | Read overlay data via `<address_space>::<address>` using the response's `address_space` / `qualified_start`. |
 | `delete_memory_block` | Removes a memory block and its contents, including overlay blocks. | Name must match exactly; the response returns the removed block's metadata. |
 | `set_image_base` | Rebases the whole program image; addresses from earlier responses no longer resolve. | Re-read `get_metadata` after rebasing and prefer address-based lookups. |
-| `close_program` | Closes an open program. The tool itself does not save; Ghidra may prompt when running in the GUI. | Call `save_program` (or `save_all_programs`) first. |
+| `close_program` | Closes an open program. The tool itself does not save, and unsaved edits are discarded without a GUI prompt. | Call `save_program` (or `save_all_programs`) first. |
 
 `get_ui_cursor` is GUI-only: it reads the CodeBrowser cursor and is registered only when the
 plugin reports the `gui_context` capability. Clients connected to a plugin without a GUI tool do

@@ -16,6 +16,7 @@ import com.google.gson.JsonParser;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressOverflowException;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.Array;
 import ghidra.program.model.data.ArrayDataType;
 import ghidra.program.model.data.CategoryPath;
@@ -33,6 +34,7 @@ import ghidra.program.model.data.TypeDef;
 import ghidra.program.model.data.Union;
 import ghidra.program.model.data.UnionDataType;
 import ghidra.program.model.listing.CodeUnit;
+import ghidra.program.model.listing.CodeUnitIterator;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.DataIterator;
 import ghidra.program.model.listing.Listing;
@@ -178,19 +180,23 @@ public class DataTypeToolService {
 		if (fields.isEmpty()) {
 			throw McpException.invalidParameter("fields must contain at least one field");
 		}
+		DataTypeManager manager = program.getDataTypeManager();
+		CategoryPath category = category(categoryPath);
+		DataType existing = manager.getDataType(category, name);
+		if (existing == null) {
+			existing = ToolSupport.findType(manager, name);
+		}
+		// Refuse an existing type and invalid field types before opening a transaction. A
+		// rolled-back transaction can leave a deferred undo that later reverts a committed edit.
+		if (existing != null && (!replacePlaceholder || existing.getLength() > 1)) {
+			throw McpException.conflict("Structure '" + name + "' already exists at "
+				+ existing.getPathName());
+		}
+		validateFieldTypes(program, fields);
+		DataType placeholder = existing;
 		return write(program, "Create structure " + name, () -> {
-			DataTypeManager manager = program.getDataTypeManager();
-			CategoryPath category = category(categoryPath);
-			DataType existing = manager.getDataType(category, name);
-			if (existing == null) {
-				existing = ToolSupport.findType(manager, name);
-			}
-			if (existing != null) {
-				if (!replacePlaceholder || existing.getLength() > 1) {
-					throw McpException.conflict("Structure '" + name + "' already exists at "
-						+ existing.getPathName());
-				}
-				manager.remove(existing);
+			if (placeholder != null) {
+				manager.remove(placeholder);
 			}
 			StructureDataType structure = new StructureDataType(category, name, 0, manager);
 			populateStructure(program, structure, fields);
@@ -211,13 +217,15 @@ public class DataTypeToolService {
 		if (width != 1 && width != 2 && width != 4 && width != 8) {
 			throw McpException.invalidParameter("size must be 1, 2, 4, or 8 bytes");
 		}
+		CategoryPath category = category(categoryPath);
+		DataTypeManager manager = program.getDataTypeManager();
+		// Refuse an existing enum before opening a transaction.
+		DataType existing = manager.getDataType(category, name);
+		if (existing != null) {
+			throw McpException.conflict("Enum '" + name + "' already exists");
+		}
 		return write(program, "Create enum " + name, () -> {
-			DataTypeManager manager = program.getDataTypeManager();
-			DataType existing = manager.getDataType(category(categoryPath), name);
-			if (existing != null) {
-				throw McpException.conflict("Enum '" + name + "' already exists");
-			}
-			EnumDataType enumeration = new EnumDataType(category(categoryPath), name, width, manager);
+			EnumDataType enumeration = new EnumDataType(category, name, width, manager);
 			for (Map.Entry<String, Long> value : values.entrySet()) {
 				enumeration.add(value.getKey(), value.getValue());
 			}
@@ -232,9 +240,10 @@ public class DataTypeToolService {
 		ToolSupport.require(structName, "struct_name");
 		ToolSupport.require(fieldName, "field_name");
 		ToolSupport.require(fieldType, "field_type");
+		// Resolve the structure and field type before opening a transaction.
+		Structure structure = structure(program, structName);
+		DataType type = resolveFieldType(program, fieldType);
 		return write(program, "Add struct field", () -> {
-			Structure structure = structure(program, structName);
-			DataType type = resolveFieldType(program, fieldType);
 			int length = type.getLength();
 			if (offset >= 0) {
 				if (structure.getLength() < offset) {
@@ -253,25 +262,27 @@ public class DataTypeToolService {
 
 	public Object removeStructField(Program program, String structName, String fieldName, int offset) {
 		ToolSupport.require(structName, "struct_name");
+		// Resolve the field before opening a transaction.
+		Structure structure = structure(program, structName);
+		DataTypeComponent target = null;
+		for (DataTypeComponent component : structure.getDefinedComponents()) {
+			if (fieldName != null && !fieldName.isEmpty()
+					&& fieldName.equals(component.getFieldName())) {
+				target = component;
+				break;
+			}
+			if ((fieldName == null || fieldName.isEmpty()) && offset == component.getOffset()) {
+				target = component;
+				break;
+			}
+		}
+		if (target == null) {
+			throw McpException.notFound("Field not found: " + (fieldName != null ? fieldName : offset));
+		}
+		DataTypeComponent field = target;
 		return write(program, "Remove struct field", () -> {
-			Structure structure = structure(program, structName);
-			DataTypeComponent target = null;
-			for (DataTypeComponent component : structure.getDefinedComponents()) {
-				if (fieldName != null && !fieldName.isEmpty()
-						&& fieldName.equals(component.getFieldName())) {
-					target = component;
-					break;
-				}
-				if ((fieldName == null || fieldName.isEmpty()) && offset == component.getOffset()) {
-					target = component;
-					break;
-				}
-			}
-			if (target == null) {
-				throw McpException.notFound("Field not found: " + (fieldName != null ? fieldName : offset));
-			}
-			String removed = target.getFieldName();
-			structure.delete(target.getOrdinal());
+			String removed = field.getFieldName();
+			structure.delete(field.getOrdinal());
 			return ToolSupport.map("struct_name", structName, "removed", removed,
 				"size", structure.getLength());
 		});
@@ -280,33 +291,35 @@ public class DataTypeToolService {
 	public Object modifyStructField(Program program, String structName, String fieldName,
 			String newName, String newType, int newOffset, String comment) {
 		ToolSupport.require(structName, "struct_name");
+		// Resolve the structure, field, and replacement type before opening a transaction.
+		Structure structure = structure(program, structName);
+		DataTypeComponent target = null;
+		for (DataTypeComponent component : structure.getDefinedComponents()) {
+			if (fieldName != null && fieldName.equals(component.getFieldName())) {
+				target = component;
+				break;
+			}
+		}
+		if (target == null) {
+			throw McpException.notFound("Field not found: " + fieldName);
+		}
+		DataType type = newType != null && !newType.isEmpty()
+				? resolveFieldType(program, newType) : target.getDataType();
+		String name = newName != null && !newName.isEmpty() ? newName : target.getFieldName();
+		DataTypeComponent field = target;
 		return write(program, "Modify struct field", () -> {
-			Structure structure = structure(program, structName);
-			DataTypeComponent target = null;
-			for (DataTypeComponent component : structure.getDefinedComponents()) {
-				if (fieldName != null && fieldName.equals(component.getFieldName())) {
-					target = component;
-					break;
-				}
-			}
-			if (target == null) {
-				throw McpException.notFound("Field not found: " + fieldName);
-			}
-			String name = newName != null && !newName.isEmpty() ? newName : target.getFieldName();
-			DataType type = newType != null && !newType.isEmpty()
-					? resolveFieldType(program, newType) : target.getDataType();
 			int length = type.getLength();
-			if (newOffset >= 0 && newOffset != target.getOffset()) {
-				structure.delete(target.getOrdinal());
+			if (newOffset >= 0 && newOffset != field.getOffset()) {
+				structure.delete(field.getOrdinal());
 				if (structure.getLength() < newOffset) {
 					structure.setLength(newOffset);
 				}
 				structure.insertAtOffset(newOffset, type, length, name,
-					comment != null ? comment : target.getComment());
+					comment != null ? comment : field.getComment());
 			}
 			else {
-				structure.replace(target.getOrdinal(), type, length, name,
-					comment != null ? comment : target.getComment());
+				structure.replace(field.getOrdinal(), type, length, name,
+					comment != null ? comment : field.getComment());
 			}
 			return ToolSupport.map("struct_name", structName, "field_name", name,
 				"field_type", type.getDisplayName(), "size", structure.getLength());
@@ -318,8 +331,9 @@ public class DataTypeToolService {
 		if (newSize < 0) {
 			throw McpException.invalidParameter("new_size must be nonnegative");
 		}
+		// Resolve the structure before opening a transaction.
+		Structure structure = structure(program, structName);
 		return write(program, "Resize struct", () -> {
-			Structure structure = structure(program, structName);
 			structure.setLength(newSize);
 			return ToolSupport.map("struct_name", structName, "size", structure.getLength());
 		});
@@ -328,6 +342,8 @@ public class DataTypeToolService {
 	public Object recreateStruct(Program program, String name, String fieldsJson, String categoryPath) {
 		ToolSupport.require(name, "name");
 		List<Field> fields = parseFields(fieldsJson);
+		// Validate the field types before removing/replacing the existing type in a transaction.
+		validateFieldTypes(program, fields);
 		return write(program, "Recreate struct " + name, () -> {
 			DataTypeManager manager = program.getDataTypeManager();
 			DataType existing = ToolSupport.findType(manager, name);
@@ -346,19 +362,31 @@ public class DataTypeToolService {
 		ToolSupport.require(typeName, "type_name");
 		Address addr = ToolSupport.address(program, address);
 		DataType type = ToolSupport.dataType(program, typeName);
-		return write(program, "Apply data type", () -> {
-			Listing listing = program.getListing();
-			int length = type.getLength();
-			Address end = addr;
-			if (length > 0) {
-				try {
-					end = addr.addNoWrap(length - 1L);
-				}
-				catch (AddressOverflowException e) {
-					throw McpException.invalidParameter("Data type " + type.getDisplayName()
-						+ " extends beyond the address space at " + addr);
+		Listing listing = program.getListing();
+		int length = type.getLength();
+		if (length == 0) {
+			throw McpException.invalidParameter(
+				"Data type " + type.getDisplayName() + " has zero length");
+		}
+		Address end = dataEnd(addr, length, type);
+		if (length > 0) {
+			// Refuse expected conflicts before opening a transaction. Ending a transaction with
+			// rollback can leave a deferred undo that later reverts a committed edit, so an
+			// expected refusal must not reach the transactional mutation path.
+			if (!program.getMemory().contains(addr, end)) {
+				throw McpException.failed("Cannot apply " + type.getDisplayName() + " at " + addr
+					+ ": insufficient memory for " + length + " bytes");
+			}
+			if (!clearExisting) {
+				CodeUnit conflict = firstCodeUnit(listing, addr, end);
+				if (conflict != null) {
+					throw McpException.failed("Cannot apply " + type.getDisplayName() + " at " + addr
+						+ ": conflicting code unit exists at " + conflict.getMinAddress() + " to "
+						+ conflict.getMaxAddress() + "; pass clear_existing=true to replace it");
 				}
 			}
+		}
+		return write(program, "Apply data type", () -> {
 			Data previous = listing.getDataContaining(addr);
 			if (clearExisting) {
 				// A code unit is atomic: replacing part of an existing item requires clearing the
@@ -402,68 +430,78 @@ public class DataTypeToolService {
 
 	public Object deleteDataType(Program program, String typeName, boolean force) {
 		ToolSupport.require(typeName, "type_name");
-		return write(program, "Delete data type", () -> {
-			DataTypeManager manager = program.getDataTypeManager();
-			DataType type = ToolSupport.findType(manager, typeName);
-			if (type == null) {
-				throw McpException.notFound("Data type not found: " + typeName);
+		DataTypeManager manager = program.getDataTypeManager();
+		DataType type = ToolSupport.findType(manager, typeName);
+		if (type == null) {
+			throw McpException.notFound("Data type not found: " + typeName);
+		}
+		String path = type.getPathName();
+		// Report references so destructive deletion is visible.
+		List<String> typeReferences = new ArrayList<>();
+		for (DataType user : manager.getDataTypesContaining(type)) {
+			typeReferences.add(user.getPathName());
+		}
+		// Index the types that reference the target so data-item checks are a cheap path
+		// lookup instead of a recursive walk for every defined item.
+		Set<String> referencingPaths = referencingTypePaths(manager, type);
+		List<DataRange> dataReferences = new ArrayList<>();
+		int scanned = 0;
+		boolean scanTruncated = false;
+		DataIterator data = program.getListing().getDefinedData(true);
+		while (data.hasNext()) {
+			if (scanned >= MAX_DATATYPE_REFERENCE_SCAN) {
+				scanTruncated = true;
+				break;
 			}
-			String path = type.getPathName();
-			// Report references so destructive deletion is visible.
-			List<String> typeReferences = new ArrayList<>();
-			for (DataType user : manager.getDataTypesContaining(type)) {
-				typeReferences.add(user.getPathName());
-			}
-			// Index the types that reference the target so data-item checks are a cheap path
-			// lookup instead of a recursive walk for every defined item.
-			Set<String> referencingPaths = referencingTypePaths(manager, type);
-			List<Data> dataReferences = new ArrayList<>();
-			int scanned = 0;
-			boolean scanTruncated = false;
-			DataIterator data = program.getListing().getDefinedData(true);
-			while (data.hasNext()) {
-				if (scanned >= MAX_DATATYPE_REFERENCE_SCAN) {
-					scanTruncated = true;
+			Data item = data.next();
+			scanned++;
+			if (dataReferencesType(item, type, referencingPaths)) {
+				dataReferences.add(new DataRange(item.getMinAddress(), item.getMaxAddress()));
+				if (!force) {
 					break;
 				}
-				Data item = data.next();
-				scanned++;
-				if (dataReferencesType(item, type, referencingPaths)) {
-					dataReferences.add(item);
-					if (!force) {
-						break;
-					}
-				}
 			}
-			List<String> references = new ArrayList<>(typeReferences);
-			for (Data item : dataReferences) {
-				references.add(item.getAddress().toString());
-			}
-			if (!force && !references.isEmpty()) {
-				throw McpException.typeInUse("Type is referenced by " + references
-					+ "; pass force=true to delete");
-			}
-			if (!force && scanTruncated) {
-				throw McpException.failed("Stopped after scanning " + MAX_DATATYPE_REFERENCE_SCAN
-					+ " data items; cannot confirm the type is unreferenced. Pass force=true to "
-					+ "delete it anyway");
+		}
+		List<String> references = new ArrayList<>(typeReferences);
+		for (DataRange range : dataReferences) {
+			references.add(range.min().toString());
+		}
+		// Refuse expected deletions before opening a transaction. A rolled-back transaction can
+		// leave a deferred undo that later reverts a committed edit (and revive the type), so a
+		// non-forced refusal must never reach the transactional mutation path.
+		if (!force && !references.isEmpty()) {
+			throw McpException.typeInUse("Type is referenced by " + references
+				+ "; pass force=true to delete");
+		}
+		if (!force && scanTruncated) {
+			throw McpException.failed("Stopped after scanning " + MAX_DATATYPE_REFERENCE_SCAN
+				+ " data items; cannot confirm the type is unreferenced. Pass force=true to "
+				+ "delete it anyway");
+		}
+		int scannedData = scanned;
+		boolean truncated = scanTruncated;
+		return write(program, "Delete data type", () -> {
+			// Re-resolve the type inside the transaction; only mutations are transactional.
+			DataType current = ToolSupport.findType(manager, path);
+			if (current == null) {
+				throw McpException.notFound("Data type not found: " + typeName);
 			}
 			// Clear composite data items that nest the type. Clearing them also prevents the
 			// type from reappearing when a later apply_data_type resolves the stale reference.
 			List<String> cleared = new ArrayList<>();
 			if (force) {
 				Listing listing = program.getListing();
-				for (Data item : dataReferences) {
-					listing.clearCodeUnits(item.getMinAddress(), item.getMaxAddress(), false);
-					cleared.add(item.getMinAddress().toString());
+				for (DataRange range : dataReferences) {
+					listing.clearCodeUnits(range.min(), range.max(), false);
+					cleared.add(range.min().toString());
 				}
 			}
-			boolean removed = manager.remove(type);
+			boolean removed = manager.remove(current);
 			if (!removed) {
 				throw McpException.failed("Data type '" + path + "' could not be removed");
 			}
 			DataType remaining = ToolSupport.findType(manager, path);
-			if (remaining != null || manager.contains(type)) {
+			if (remaining != null || manager.contains(current)) {
 				throw McpException.failed("Data type '" + path
 					+ "' is still reachable after deletion; references remain");
 			}
@@ -475,9 +513,9 @@ public class DataTypeToolService {
 			result.put("cleared_data", cleared);
 			result.put("cleared_count", cleared.size());
 			result.put("referencing_types", typeReferences);
-			result.put("scanned_data", scanned);
+			result.put("scanned_data", scannedData);
 			result.put("scan_limit", MAX_DATATYPE_REFERENCE_SCAN);
-			result.put("scan_truncated", scanTruncated);
+			result.put("scan_truncated", truncated);
 			return result;
 		});
 	}
@@ -502,6 +540,33 @@ public class DataTypeToolService {
 		return paths;
 	}
 
+	/** Returns the last address covered by a type, or the start address for dynamic types. */
+	private static Address dataEnd(Address start, int length, DataType type) {
+		if (length <= 0) {
+			return start;
+		}
+		try {
+			return start.addNoWrap(length - 1L);
+		}
+		catch (AddressOverflowException e) {
+			throw McpException.invalidParameter("Data type " + type.getDisplayName()
+				+ " extends beyond the address space at " + start);
+		}
+	}
+
+	/**
+	 * Returns the first defined code unit that overlaps {@code start..end}, or null when the
+	 * range is undefined. Used to refuse a non-clearing apply before a transaction is opened.
+	 */
+	private static CodeUnit firstCodeUnit(Listing listing, Address start, Address end) {
+		CodeUnit containing = listing.getCodeUnitContaining(start);
+		if (containing != null) {
+			return containing;
+		}
+		CodeUnitIterator iterator = listing.getCodeUnits(new AddressSet(start, end), true);
+		return iterator.hasNext() ? iterator.next() : null;
+	}
+
 	/** Fast reference check using the type index, with a walk for dynamic pointer/array types. */
 	private static boolean dataReferencesType(Data data, DataType target, Set<String> referencingPaths) {
 		DataType candidate = data.getDataType();
@@ -521,11 +586,20 @@ public class DataTypeToolService {
 	public Object renameDataType(Program program, String oldName, String newName) {
 		ToolSupport.require(oldName, "type_name");
 		ToolSupport.require(newName, "new_name");
-		return write(program, "Rename data type", () -> {
-			DataType type = ToolSupport.findType(program.getDataTypeManager(), oldName);
-			if (type == null) {
-				throw McpException.notFound("Data type not found: " + oldName);
+		// Resolve the type and refuse a duplicate name before opening a transaction.
+		DataTypeManager manager = program.getDataTypeManager();
+		DataType type = ToolSupport.findType(manager, oldName);
+		if (type == null) {
+			throw McpException.notFound("Data type not found: " + oldName);
+		}
+		if (!newName.equals(type.getName())) {
+			DataType duplicate = manager.getDataType(type.getCategoryPath(), newName);
+			if (duplicate != null && !duplicate.equals(type)) {
+				throw McpException.conflict("Data type '" + newName + "' already exists at "
+					+ duplicate.getPathName());
 			}
+		}
+		return write(program, "Rename data type", () -> {
 			String oldPath = type.getPathName();
 			type.setName(newName);
 			return ToolSupport.map("old_name", oldPath, "new_name", type.getPathName());
@@ -535,12 +609,13 @@ public class DataTypeToolService {
 	public Object cloneDataType(Program program, String typeName, String newName, String categoryPath) {
 		ToolSupport.require(typeName, "type_name");
 		ToolSupport.require(newName, "new_name");
+		// Resolve the source type before opening a transaction.
+		DataTypeManager manager = program.getDataTypeManager();
+		DataType type = ToolSupport.findType(manager, typeName);
+		if (type == null) {
+			throw McpException.notFound("Data type not found: " + typeName);
+		}
 		return write(program, "Clone data type", () -> {
-			DataTypeManager manager = program.getDataTypeManager();
-			DataType type = ToolSupport.findType(manager, typeName);
-			if (type == null) {
-				throw McpException.notFound("Data type not found: " + typeName);
-			}
 			DataType copy = type.copy(manager);
 			copy.setName(newName);
 			DataType created = manager.addDataType(copy, null);
@@ -607,6 +682,13 @@ public class DataTypeToolService {
 		return type;
 	}
 
+	/** Resolves every field type so an unknown type is refused before a transaction opens. */
+	private static void validateFieldTypes(Program program, List<Field> fields) {
+		for (Field field : fields) {
+			resolveFieldType(program, field.type);
+		}
+	}
+
 	private static void populateStructure(Program program, StructureDataType structure,
 			List<Field> fields) {
 		int next = 0;
@@ -664,6 +746,10 @@ public class DataTypeToolService {
 
 	/** A parsed structure field. */
 	private record Field(String name, String type, int offset, int size, String comment) {
+	}
+
+	/** A data item range recorded during reference validation and cleared inside a transaction. */
+	private record DataRange(Address min, Address max) {
 	}
 
 	private static List<Field> parseFields(String json) {

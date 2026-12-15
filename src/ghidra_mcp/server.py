@@ -741,8 +741,8 @@ def create_server(
     def close_program(name: str | None = None, path: str | None = None) -> Result:
         """Close a program by name or project path.
 
-        The tool does not save: call save_program first if you want to keep edits. Ghidra may
-        prompt to save when running in the GUI.
+        The tool does not save: unsaved edits are discarded without a GUI prompt. Call
+        save_program first if you want to keep them.
         """
         return post("close_program", name=name, path=path)
 

@@ -9,6 +9,7 @@ import java.util.Map;
 
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressOverflowException;
 import ghidra.program.model.listing.Bookmark;
 import ghidra.program.model.listing.BookmarkManager;
 import ghidra.program.model.listing.Program;
@@ -113,17 +114,22 @@ public class ProgramToolService {
 
 	public Object closeProgram(Program program, String name, String path) {
 		Program target = resolve(program, name, path);
+		boolean hadChanges = target.isChanged();
 		provider.closeProgram(target);
-		return ToolSupport.map("closed", true, "name", target.getName());
+		return ToolSupport.map("closed", true, "name", target.getName(),
+			"unsaved_changes_discarded", hadChanges);
 	}
 
 	public Object reanalyze(Program program) {
 		return provider.runWrite(() -> {
 			try {
 				AutoAnalysisManager manager = AutoAnalysisManager.getAnalysisManager(program);
+				// Schedule the full analyzer set so this is a real re-analysis, not just a
+				// drain of already-queued changes.
+				manager.reAnalyzeAll(null);
 				manager.startAnalysis(TaskMonitor.DUMMY);
 				return ToolSupport.map("name", program.getName(), "started", true,
-					"analyzing", manager.isAnalyzing());
+					"full_reanalysis", true, "analyzing", manager.isAnalyzing());
 			}
 			catch (Exception e) {
 				throw McpException.failed("Analysis failed: " + e.getMessage(), e);
@@ -197,9 +203,25 @@ public class ProgramToolService {
 		if (size <= 0) {
 			throw McpException.invalidParameter("size must be greater than zero");
 		}
+		// Validate the name, range, and byte payload before opening a transaction.
+		if (program.getMemory().getBlock(name) != null) {
+			throw McpException.conflict("Memory block '" + name + "' already exists");
+		}
+		Address end;
+		try {
+			end = start.addNoWrap(size - 1L);
+		}
+		catch (AddressOverflowException e) {
+			throw McpException.invalidParameter("Block of size " + size
+				+ " extends beyond the address space at " + start);
+		}
+		if (!overlay && program.getMemory().intersects(start, end)) {
+			throw McpException.conflict("Address range " + start + " to " + end
+				+ " overlaps existing memory");
+		}
+		byte[] bytes = parseBytes(bytesHex);
 		return write(program, "Create memory block", () -> {
 			MemoryBlock block;
-			byte[] bytes = parseBytes(bytesHex);
 			if (bytes != null && bytes.length > 0) {
 				block = program.getMemory().createInitializedBlock(name, start,
 					new ByteArrayInputStream(bytes), size, TaskMonitor.DUMMY, overlay);
@@ -215,11 +237,12 @@ public class ProgramToolService {
 
 	public Object deleteMemoryBlock(Program program, String name) {
 		ToolSupport.require(name, "name");
+		// Resolve the block before opening a transaction.
+		MemoryBlock block = program.getMemory().getBlock(name);
+		if (block == null) {
+			throw McpException.notFound("Memory block not found: " + name);
+		}
 		return write(program, "Delete memory block", () -> {
-			MemoryBlock block = program.getMemory().getBlock(name);
-			if (block == null) {
-				throw McpException.notFound("Memory block not found: " + name);
-			}
 			Map<String, Object> info = new LinkedHashMap<>(blockInfo(block));
 			program.getMemory().removeBlock(block, TaskMonitor.DUMMY);
 			if (program.getMemory().getBlock(name) != null) {
@@ -233,11 +256,12 @@ public class ProgramToolService {
 	public Object setMemoryBlock(Program program, String name, String newName, boolean read,
 			boolean write, boolean execute, String comment) {
 		ToolSupport.require(name, "name");
+		// Resolve the block before opening a transaction.
+		MemoryBlock block = program.getMemory().getBlock(name);
+		if (block == null) {
+			throw McpException.notFound("Memory block not found: " + name);
+		}
 		return write(program, "Set memory block", () -> {
-			MemoryBlock block = program.getMemory().getBlock(name);
-			if (block == null) {
-				throw McpException.notFound("Memory block not found: " + name);
-			}
 			if (newName != null && !newName.isEmpty()) {
 				block.setName(newName);
 			}
@@ -253,7 +277,7 @@ public class ProgramToolService {
 		Address base = ToolSupport.address(program, address);
 		return write(program, "Set image base", () -> {
 			Address previous = program.getImageBase();
-			program.setImageBase(base, true);
+			provider.setImageBase(program, base);
 			return ToolSupport.map("previous", previous.toString(),
 				"image_base", program.getImageBase().toString());
 		});
@@ -310,7 +334,12 @@ public class ProgramToolService {
 		}
 		byte[] bytes = new byte[cleaned.length() / 2];
 		for (int i = 0; i < bytes.length; i++) {
-			bytes[i] = (byte) Integer.parseInt(cleaned.substring(i * 2, i * 2 + 2), 16);
+			try {
+				bytes[i] = (byte) Integer.parseInt(cleaned.substring(i * 2, i * 2 + 2), 16);
+			}
+			catch (NumberFormatException e) {
+				throw McpException.invalidParameter("bytes must be hexadecimal digits");
+			}
 		}
 		return bytes;
 	}

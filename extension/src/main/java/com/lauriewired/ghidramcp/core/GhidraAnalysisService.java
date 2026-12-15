@@ -481,6 +481,15 @@ public class GhidraAnalysisService {
 
 	private Renamed renameFunction(Program program, Function f, String newName) {
 		requireNonEmpty(newName, "new_name");
+		// Refuse a duplicate name before opening a transaction.
+		if (!newName.equals(f.getName())) {
+			List<Symbol> duplicates = program.getSymbolTable().getSymbols(newName,
+				f.getParentNamespace());
+			if (!duplicates.isEmpty()) {
+				throw McpException.conflict("A symbol named '" + newName
+					+ "' already exists in " + f.getParentNamespace().getName(true));
+			}
+		}
 		return write(program, "Rename function", () -> {
 			String old = f.getName();
 			f.setName(newName, SourceType.USER_DEFINED);
@@ -496,6 +505,15 @@ public class GhidraAnalysisService {
 		Symbol existing = st.getPrimarySymbol(addr);
 		if (data == null && existing == null) {
 			throw McpException.notFound("No defined data or symbol at " + addr);
+		}
+		// Refuse a duplicate symbol name before opening a transaction.
+		if (existing == null || !existing.getName().equals(newName)) {
+			for (Symbol candidate : st.getSymbols(addr)) {
+				if (candidate.getName().equals(newName)) {
+					throw McpException.conflict("A symbol named '" + newName
+						+ "' already exists at " + addr);
+				}
+			}
 		}
 		return write(program, "Rename data", () -> {
 			Symbol symbol = st.getPrimarySymbol(addr);
@@ -515,6 +533,12 @@ public class GhidraAnalysisService {
 		requireNonEmpty(oldName, "old_name");
 		requireNonEmpty(newName, "new_name");
 		Function f = functionByNameOrAddress(program, functionName, functionAddress);
+		// Refuse a duplicate database variable name before the decompiler write path runs.
+		Variable duplicateVariable = databaseVariable(f, newName);
+		if (duplicateVariable != null && !newName.equals(oldName)) {
+			throw McpException.conflict(
+				"A variable named '" + newName + "' already exists in " + f.getName());
+		}
 		return withDecompiler(program, f, monitor, results -> {
 			HighFunction hf = highFunction(results);
 			HighSymbol target = null;

@@ -18,6 +18,9 @@ import com.lauriewired.ghidramcp.core.ProgramProvider;
 import com.lauriewired.ghidramcp.core.ToolSupport;
 
 import ghidra.app.script.GhidraScript;
+import ghidra.framework.data.DomainObjectAdapterDB;
+import ghidra.framework.model.TransactionInfo;
+import ghidra.framework.model.TransactionListener;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataTypeComponent;
 import ghidra.program.model.data.Structure;
@@ -30,6 +33,7 @@ public class StructEditingRegressionTest extends GhidraScript {
 	private static final String RECREATE_STRUCT = "McpStructRecreate";
 	private static final String ADD_STRUCT = "McpStructAdd";
 	private static final String MODIFY_STRUCT = "McpStructModify";
+	private static final String REFUSAL_STRUCT = "McpStructRefusal";
 
 	private Program program;
 	private DataTypeToolService service;
@@ -45,6 +49,7 @@ public class StructEditingRegressionTest extends GhidraScript {
 		addFieldAppendsAndInserts();
 		modifyFieldRetypesAndMoves();
 		modifyMissingFieldIsNotFound();
+		refusedStructEditsOpenNoTransaction();
 
 		println("REGRESSION PASSED: struct create/recreate/add/modify sizes and offsets");
 	}
@@ -186,6 +191,76 @@ public class StructEditingRegressionTest extends GhidraScript {
 			}
 		}
 		println("PASS: modify_struct_field reports NOT_FOUND for a missing field");
+	}
+
+	/**
+	 * R2 audit: duplicate-type conflicts, unknown field types, and missing fields are all refused
+	 * before a write transaction opens.
+	 */
+	private void refusedStructEditsOpenNoTransaction() throws Exception {
+		removeType(REFUSAL_STRUCT);
+		map(service.createStruct(program, REFUSAL_STRUCT, "[{\"name\":\"a\",\"type\":\"int\"}]",
+			false, null));
+		TransactionCounter counter = new TransactionCounter();
+		program.addTransactionListener(counter);
+		try {
+			expectCode("NAME_CONFLICT",
+				() -> service.createStruct(program, REFUSAL_STRUCT,
+					"[{\"name\":\"b\",\"type\":\"int\"}]", false, null));
+			expectCode("NOT_FOUND",
+				() -> service.createStruct(program, "McpStructUnknownField",
+					"[{\"name\":\"b\",\"type\":\"McpNoSuchType\"}]", false, null));
+			expectCode("NOT_FOUND",
+				() -> service.modifyStructField(program, REFUSAL_STRUCT, "missing", "x", "int",
+					-1, null));
+		}
+		finally {
+			program.removeTransactionListener(counter);
+		}
+		if (counter.started != 0) {
+			fail("pre-mutation struct refusals opened " + counter.started + " transaction(s)");
+		}
+		removeType(REFUSAL_STRUCT);
+		println("PASS: pre-mutation struct refusals open no transaction");
+	}
+
+	private void expectCode(String code, ThrowingAction action) throws Exception {
+		try {
+			action.run();
+			fail("expected " + code + " but the call succeeded");
+		}
+		catch (McpException expected) {
+			if (!code.equals(expected.code())) {
+				fail("expected " + code + " but got " + expected.code());
+			}
+		}
+	}
+
+	@FunctionalInterface
+	private interface ThrowingAction {
+		void run() throws Exception;
+	}
+
+	/** Counts started transactions without changing write behavior. */
+	private static final class TransactionCounter implements TransactionListener {
+		int started;
+
+		@Override
+		public void transactionStarted(DomainObjectAdapterDB domainObj, TransactionInfo tx) {
+			started++;
+		}
+
+		@Override
+		public void transactionEnded(DomainObjectAdapterDB domainObj) {
+		}
+
+		@Override
+		public void undoStackChanged(DomainObjectAdapterDB domainObj) {
+		}
+
+		@Override
+		public void undoRedoOccurred(DomainObjectAdapterDB domainObj) {
+		}
 	}
 
 	private void removeType(String name) {

@@ -83,6 +83,7 @@ public class DeleteDataTypeRegressionTest extends GhidraScript {
 		// Reproduces the audit report: a later apply_data_type must not revive the type.
 		service.applyDataType(program, base.toString(), "int", true);
 		assertTypeGone(type);
+		assertAbsentFromFindDataTypes(type);
 
 		println("PASS: force delete cleared a referenced data item and the type stayed deleted");
 	}
@@ -199,6 +200,12 @@ public class DeleteDataTypeRegressionTest extends GhidraScript {
 		assertDeleted(result);
 		assertTypeGone(type);
 
+		// R1 regression: a forced delete that follows a non-forced refusal must stay durable
+		// across a later write. A rolled-back refusal transaction used to be able to revive it.
+		service.applyDataType(program, base.toString(), "int", true);
+		assertTypeGone(type);
+		assertAbsentFromFindDataTypes(type);
+
 		println("PASS: non-forced deletion refused and preserved the type and data");
 	}
 
@@ -282,6 +289,21 @@ public class DeleteDataTypeRegressionTest extends GhidraScript {
 			return null;
 		}
 		return list;
+	}
+
+	/** Asserts absence through the find_data_types tool, which walks manager.getAllDataTypes(). */
+	private void assertAbsentFromFindDataTypes(DataType type) {
+		Map<?, ?> result = map(service.findDataTypes(program, type.getName(), null, 0, 0));
+		Object rows = result.get("data_types");
+		if (!(rows instanceof List<?> list)) {
+			fail("find_data_types did not return a data_types list: " + result);
+			return;
+		}
+		for (Object row : list) {
+			if (row instanceof Map<?, ?> map && type.getPathName().equals(map.get("path"))) {
+				fail("find_data_types still reports the deleted type: " + row);
+			}
+		}
 	}
 
 	private void assertTypeGone(DataType type) {
