@@ -1,6 +1,6 @@
 import pytest
 
-from ghidra_mcp.backend import BackendError, DeferredBackend, GhidraBackend
+from ghidra_mcp.backend import BackendError, GhidraBackend
 
 
 def test_success_returns_data(fake_backend):
@@ -42,26 +42,3 @@ def test_none_params_are_dropped_and_post_is_form_encoded(fake_backend):
 
 def test_health_returns_none_when_unreachable():
     assert GhidraBackend("http://127.0.0.1:1/").health(timeout=0.5) is None
-
-
-def test_deferred_backend_not_ready():
-    backend = DeferredBackend(1, 1, wait_timeout=0.05)
-    with pytest.raises(BackendError) as info:
-        backend.get("program_info")
-    assert info.value.code == "NOT_READY"
-
-
-def test_deferred_backend_failure_is_reported():
-    backend = DeferredBackend(1, 1, wait_timeout=0.05)
-    backend.set_failed("LoadException: bad file")
-    with pytest.raises(BackendError) as info:
-        backend.get("program_info")
-    assert info.value.code == "HEADLESS_FAILED"
-    assert "bad file" in info.value.message
-
-
-def test_deferred_backend_ready(fake_backend):
-    fake_backend.ok("/program_info", {"name": "x"})
-    backend = DeferredBackend(1, 5, wait_timeout=0.05)
-    backend.set_ready(fake_backend.url)
-    assert backend.get("program_info") == {"name": "x"}

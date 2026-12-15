@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from typing import Any
 from urllib.parse import urljoin
 
@@ -103,34 +102,3 @@ class GhidraBackend:
             return None
         finally:
             self.timeout = saved
-
-
-class DeferredBackend(GhidraBackend):
-    """A backend whose URL becomes known later (headless mode, while the program loads)."""
-
-    def __init__(self, connect_timeout: float, read_timeout: float, wait_timeout: float):
-        super().__init__("http://127.0.0.1:0/", connect_timeout, read_timeout)
-        self.wait_timeout = wait_timeout
-        self._ready = threading.Event()
-        self._failure: str | None = None
-        self.status = "starting"
-
-    def set_ready(self, base_url: str) -> None:
-        self.base_url = base_url
-        self.status = "ready"
-        self._ready.set()
-
-    def set_failed(self, message: str) -> None:
-        self._failure = message
-        self.status = "failed"
-        self._ready.set()
-
-    def request(self, method: str, endpoint: str, params: dict[str, Any] | None = None) -> Any:
-        if not self._ready.wait(self.wait_timeout):
-            raise BackendError(
-                "NOT_READY",
-                f"The program is still being loaded or analyzed ({self.status}). Retry shortly.",
-            )
-        if self._failure is not None:
-            raise BackendError("HEADLESS_FAILED", self._failure)
-        return super().request(method, endpoint, params)

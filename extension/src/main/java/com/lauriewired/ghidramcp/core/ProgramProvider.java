@@ -19,7 +19,7 @@ public interface ProgramProvider {
 	/** @return the target program, or null if none is open */
 	Program getProgram();
 
-	/** @return "gui" or "headless" */
+	/** @return "gui" */
 	String mode();
 
 	Set<String> capabilities();

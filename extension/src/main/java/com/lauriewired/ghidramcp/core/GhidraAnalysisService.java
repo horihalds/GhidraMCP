@@ -42,7 +42,7 @@ import ghidra.util.task.TaskMonitor;
 
 /**
  * Analysis and annotation operations on an explicitly supplied {@link Program}. Has no
- * dependency on the Ghidra GUI, so it is shared by the GUI plugin and headless mode.
+ * dependency on the Ghidra GUI.
  */
 public class GhidraAnalysisService {
 

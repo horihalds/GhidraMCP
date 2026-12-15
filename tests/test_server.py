@@ -25,7 +25,7 @@ def test_gui_tools_registered_when_available_or_unknown(capabilities):
     assert set(GUI_ONLY_TOOLS) <= names
 
 
-def test_gui_tools_hidden_in_headless():
+def test_gui_tools_hidden_without_gui_context():
     names = tool_names(create_server(GhidraBackend(), capabilities=set()))
     assert not set(GUI_ONLY_TOOLS) & names
     assert {"get_program_info", "read_memory", "get_function_calls", "list_functions"} <= names

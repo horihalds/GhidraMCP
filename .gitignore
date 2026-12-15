@@ -16,16 +16,12 @@ venv/
 htmlcov/
 *.egg-info/
 
-# Ghidra projects (e.g. from ghidra-mcp --headless --project inside the repo)
+# Ghidra projects
 *.gpr
 *.rep/
 *.lock
 *.lock~
 !uv.lock
-
-# Test fixture build by-products
-tests/fixtures/*.pdb
-tests/fixtures/*.lib
 
 # Compiled class files
 *.class

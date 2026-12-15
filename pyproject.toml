@@ -21,9 +21,6 @@ classifiers = [
     "Topic :: Software Development :: Disassemblers",
 ]
 
-[project.optional-dependencies]
-headless = ["pyghidra>=3.1"]
-
 [project.scripts]
 ghidra-mcp = "ghidra_mcp.cli:main"
 
@@ -41,4 +38,3 @@ include = ["src/ghidra_mcp", "tests", "README.md", "LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["ghidra: requires a Ghidra installation (GHIDRA_INSTALL_DIR)"]
