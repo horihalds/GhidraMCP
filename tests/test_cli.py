@@ -6,7 +6,7 @@ from ghidra_mcp.cli import build_parser
 def test_defaults():
     args = build_parser().parse_args([])
     assert args.transport == "stdio"
-    assert args.mcp_host == "127.0.0.1"
+    assert args.mcp_host == "0.0.0.0"
     assert args.timeout >= 60
 
 

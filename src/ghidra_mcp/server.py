@@ -28,7 +28,7 @@ Result = dict[str, Any]
 
 def create_server(
     backend: GhidraBackend,
-    host: str = "127.0.0.1",
+    host: str = "0.0.0.0",
     port: int = 8081,
     capabilities: set[str] | None = None,
 ) -> FastMCP:
