@@ -2,15 +2,15 @@ package com.lauriewired.ghidramcp.http;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 
 import com.lauriewired.ghidramcp.core.AnalysisToolService;
 import com.lauriewired.ghidramcp.core.CoreToolService;
@@ -27,14 +27,15 @@ import ghidra.program.model.listing.Program;
 import ghidra.util.Msg;
 
 /**
- * Loopback-only HTTP backend used by the ghidra-mcp Python server. Requests are handled one at a
- * time on a dedicated thread.
+ * HTTP backend used by the ghidra-mcp Python server. Requests are handled one at a time on a
+ * dedicated thread.
  */
 public final class BackendHttpServer {
 
 	public static final String VERSION = "2.0.0";
 
-	private static final Set<String> ALLOWED_HOSTS = Set.of("127.0.0.1", "localhost", "[::1]");
+	private static final String BIND_ADDRESS = "0.0.0.0";
+	private static final Pattern IPV4_LITERAL = Pattern.compile("^\\d{1,3}(?:\\.\\d{1,3}){3}$");
 
 	@FunctionalInterface
 	private interface Handler {
@@ -64,10 +65,10 @@ public final class BackendHttpServer {
 		registerRoutes();
 	}
 
-	/** Starts listening on 127.0.0.1. Pass port 0 to pick a free port. */
+	/** Starts listening on all IPv4 interfaces. Pass port 0 to pick a free port. */
 	public synchronized void start(int port) throws IOException {
 		stop();
-		server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
+		server = HttpServer.create(new InetSocketAddress(BIND_ADDRESS, port), 0);
 		server.createContext("/", this::dispatch);
 		executor = Executors.newSingleThreadExecutor(r -> {
 			Thread t = new Thread(r, "GhidraMCP-HTTP");
@@ -76,7 +77,7 @@ public final class BackendHttpServer {
 		});
 		server.setExecutor(executor);
 		server.start();
-		Msg.info(this, "GhidraMCP backend listening on 127.0.0.1:" + getPort());
+		Msg.info(this, "GhidraMCP backend listening on " + BIND_ADDRESS + ":" + getPort());
 	}
 
 	public synchronized int getPort() {
@@ -421,7 +422,13 @@ public final class BackendHttpServer {
 		if (colon > 0 && host.indexOf(']') < colon) {
 			host = host.substring(0, colon);
 		}
-		return ALLOWED_HOSTS.contains(host.toLowerCase());
+		host = host.toLowerCase(Locale.ROOT);
+		if (host.equals("localhost") || (host.startsWith("[") && host.endsWith("]"))) {
+			return true;
+		}
+		// Accept IP literals so LAN clients can connect by address, while still rejecting
+		// arbitrary hostnames used by DNS-rebinding attacks.
+		return IPV4_LITERAL.matcher(host).matches();
 	}
 
 	private static void send(HttpExchange exchange, int status, String json) throws IOException {

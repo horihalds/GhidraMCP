@@ -19,8 +19,8 @@ import ghidra.util.Msg;
 	packageName = ghidra.app.DeveloperPluginPackage.NAME,
 	category = PluginCategoryNames.ANALYSIS,
 	shortDescription = "GhidraMCP backend",
-	description = "Serves the current program to the ghidra-mcp MCP server over a loopback-only " +
-		"HTTP backend. Port configurable via Tool Options."
+	description = "Serves the current program to the ghidra-mcp MCP server over an HTTP backend " +
+		"listening on all interfaces (0.0.0.0). Port configurable via Tool Options."
 )
 public class GhidraMCPPlugin extends Plugin {
 
@@ -34,8 +34,8 @@ public class GhidraMCPPlugin extends Plugin {
 		super(tool);
 		Options options = tool.getOptions(OPTION_CATEGORY_NAME);
 		options.registerOption(PORT_OPTION_NAME, DEFAULT_PORT, null,
-			"The loopback port the GhidraMCP backend listens on. Requires Ghidra restart or " +
-				"plugin reload to take effect after changing.");
+			"The port the GhidraMCP backend listens on (all interfaces, 0.0.0.0). Requires " +
+				"Ghidra restart or plugin reload to take effect after changing.");
 		options.registerOption(QuietAnalysis.OPTION_NAME, true, null,
 			"Suppress Ghidra's modal Auto Analysis Summary dialog after MCP-triggered edits. " +
 				"Analysis messages are still written to the Ghidra log.");
@@ -51,7 +51,7 @@ public class GhidraMCPPlugin extends Plugin {
 			backend.start(port);
 		}
 		catch (IOException e) {
-			Msg.error(this, "Could not start the GhidraMCP backend on 127.0.0.1:" + port +
+			Msg.error(this, "Could not start the GhidraMCP backend on 0.0.0.0:" + port +
 				". Is the port in use (for example by another CodeBrowser window)?", e);
 		}
 	}

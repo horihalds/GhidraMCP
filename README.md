@@ -35,7 +35,7 @@ First, download the latest [release](https://github.com/horihalds/GhidraMCP/rele
 6. Make sure the GhidraMCPPlugin is enabled in `File` -> `Configure` -> `Developer`
 7. *Optional*: Configure the port with `Edit` -> `Tool Options` -> `GhidraMCP HTTP Server` -> `Server Port` (default: `8080`)
 
-Open a program in the CodeBrowser after installing the extension. The plugin serves the current program on `127.0.0.1` only.
+Open a program in the CodeBrowser after installing the extension. The plugin listens on `0.0.0.0` (all interfaces) on port `8080` by default. The backend has no authentication, so any host that can reach the port can read and modify the open program.
 
 ## OpenCode
 
