@@ -5,12 +5,10 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
-import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.regex.Pattern;
 
 import com.lauriewired.ghidramcp.core.AnalysisToolService;
 import com.lauriewired.ghidramcp.core.CoreToolService;
@@ -35,7 +33,6 @@ public final class BackendHttpServer {
 	public static final String VERSION = "2.0.0";
 
 	private static final String BIND_ADDRESS = "0.0.0.0";
-	private static final Pattern IPV4_LITERAL = Pattern.compile("^\\d{1,3}(?:\\.\\d{1,3}){3}$");
 
 	@FunctionalInterface
 	private interface Handler {
@@ -380,8 +377,10 @@ public final class BackendHttpServer {
 
 	private void dispatch(HttpExchange exchange) throws IOException {
 		try {
-			// Browsers attach an Origin header and DNS-rebound requests carry a foreign Host.
-			if (exchange.getRequestHeaders().containsKey("Origin") || !hostAllowed(exchange)) {
+			// Browsers attach an Origin header to cross-origin requests. Non-browser MCP clients
+			// may connect through a hostname (for example host.containers.internal), so the Host
+			// header is not restricted now that the backend binds all interfaces.
+			if (exchange.getRequestHeaders().containsKey("Origin")) {
 				throw new McpException("FORBIDDEN", 403, "Cross-origin requests are not allowed");
 			}
 			String path = exchange.getRequestURI().getPath();
@@ -411,24 +410,6 @@ public final class BackendHttpServer {
 			String message = t.getMessage() != null ? t.getMessage() : t.getClass().getName();
 			send(exchange, 500, Json.error("INTERNAL_ERROR", message));
 		}
-	}
-
-	private static boolean hostAllowed(HttpExchange exchange) {
-		String host = exchange.getRequestHeaders().getFirst("Host");
-		if (host == null) {
-			return true;
-		}
-		int colon = host.lastIndexOf(':');
-		if (colon > 0 && host.indexOf(']') < colon) {
-			host = host.substring(0, colon);
-		}
-		host = host.toLowerCase(Locale.ROOT);
-		if (host.equals("localhost") || (host.startsWith("[") && host.endsWith("]"))) {
-			return true;
-		}
-		// Accept IP literals so LAN clients can connect by address, while still rejecting
-		// arbitrary hostnames used by DNS-rebinding attacks.
-		return IPV4_LITERAL.matcher(host).matches();
 	}
 
 	private static void send(HttpExchange exchange, int status, String json) throws IOException {
